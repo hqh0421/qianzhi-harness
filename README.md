@@ -10,6 +10,13 @@ qianzhi-harness extracts the execution core from the [Qianzhi](https://github.co
 
 ---
 
+## Why Qianzhi Harness?
+
+- **Own your runtime.** Embed the execution engine directly in an existing Python application; the base package has only three direct runtime dependencies and no mandatory orchestration service.
+- **Control execution, not just prompts.** Explicit tool scopes, step budgets, middleware, approval checkpoints and fail-closed graph recovery keep business boundaries in the host's hands.
+- **Choose your integrations.** Optional official MCP and A2A adapters, an OpenAI-compatible model adapter and extension interfaces let developers connect their own tools and models without committing to a hosted platform.
+- **Keep it inspectable.** A single embeddable execution core, open Apache-2.0 licensing, runnable local examples, and content-free execution events make the foundation approachable to maintainers.
+
 ## Core features
 
 - **Minimal footprint:** a linear execution loop and minimal dependencies (pydantic, httpx, aiosqlite), easy to understand, adapt and embed in Python applications.

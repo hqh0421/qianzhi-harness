@@ -1,10 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="820" viewBox="0 0 1440 820" role="img" aria-labelledby="title description" font-family="Noto Sans CJK SC, Inter, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="850" viewBox="0 0 1440 850" role="img" aria-labelledby="title description" font-family="Noto Sans CJK SC, Inter, Arial, sans-serif">
 <title id="title">Qianzhi Harness — SDK ecosystem</title>
-<desc id="description">Verified local 0.3 candidate integrations and separate planned adapters; not a production service.</desc>
+<desc id="description">Architecture and verified local SDK integrations; a lightweight, embeddable developer runtime.</desc>
 <defs><marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 L7 3.5 L0 7 Z" fill="#94a3b8"/></marker></defs>
-<rect x="0" y="0" width="1440" height="820" rx="16" fill="#f7f9fc" stroke="#e2e8f0" stroke-width="1.4"/>
+<rect x="0" y="0" width="1440" height="850" rx="16" fill="#f7f9fc" stroke="#e2e8f0" stroke-width="1.4"/>
 <text x="30" y="48" font-size="34" font-weight="750" fill="#0f172a" text-anchor="start">Qianzhi Harness</text>
-<text x="32" y="76" font-size="17" font-weight="400" fill="#475569" text-anchor="start">Open ecosystem · Embeddable high-code Agent SDK</text>
+<text x="32" y="76" font-size="17" font-weight="400" fill="#475569" text-anchor="start">Own the runtime. Bring your own agents, models and tools.</text>
 <rect x="1065" y="25" width="340" height="45" rx="10" fill="#e8f4ff" stroke="#bfdbfe" stroke-width="1.4"/>
 <text x="1235" y="53" font-size="15" font-weight="700" fill="#1d4e89" text-anchor="middle">0.3 DEV · VERIFIED LOCAL CANDIDATE</text>
 <rect x="272" y="102" width="896" height="84" rx="13" fill="#ffffff" stroke="#d6e1ea" stroke-width="1.4"/>
@@ -21,7 +21,7 @@
 <rect x="44" y="361" width="5" height="77" rx="2" fill="#7b4bb1" stroke="#7b4bb1" stroke-width="1.4"/>
 <text x="58" y="377" font-size="19" font-weight="700" fill="#7b4bb1" text-anchor="start">A2A SDK 1.4.1</text>
 <text x="58" y="402" font-size="13" font-weight="400" fill="#526071" text-anchor="start">A2A 1.0 · JSON-RPC</text>
-<text x="58" y="421" font-size="13" font-weight="400" fill="#526071" text-anchor="start">Task / card / artifact</text>
+<text x="58" y="421" font-size="13" font-weight="400" fill="#526071" text-anchor="start">Local task / card / artifact</text>
 <rect x="30" y="465" width="220" height="109" rx="13" fill="#fff" stroke="#dbe3ea" stroke-width="1.4"/>
 <rect x="44" y="481" width="5" height="77" rx="2" fill="#dc4063" stroke="#dc4063" stroke-width="1.4"/>
 <text x="58" y="497" font-size="19" font-weight="700" fill="#dc4063" text-anchor="start">Pydantic</text>
@@ -90,10 +90,27 @@
 <path d="M1166 279 L1190 279" stroke="#94a3b8" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
 <path d="M1166 400 L1190 400" stroke="#94a3b8" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
 <path d="M1166 519 L1190 519" stroke="#94a3b8" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
-<rect x="30" y="649" width="1380" height="68" rx="10" fill="#ffffff" stroke="#d6e1ea" stroke-width="1.4"/>
-<text x="48" y="676" font-size="15" font-weight="750" fill="#0f172a" text-anchor="start">HOST RESPONSIBILITIES</text>
-<text x="48" y="698" font-size="14" font-weight="400" fill="#475569" text-anchor="start">Identity + authorization  •  credentials  •  budgets and idempotency  •  sandbox / tenant isolation  •  production A2A deployment</text>
-<rect x="30" y="732" width="1380" height="63" rx="10" fill="#f2f4f7" stroke="#b5beca" stroke-width="1.4" stroke-dasharray="7 5"/>
-<text x="48" y="758" font-size="14" font-weight="700" fill="#5b6472" text-anchor="start">NEXT  /  PLANNED (not implemented integrations)</text>
-<text x="48" y="780" font-size="14" font-weight="400" fill="#667085" text-anchor="start">OpenTelemetry exporters  •  PostgreSQL / Redis  •  native multi-provider models  •  Skills and sandbox backends  •  A2A streaming / persistent tasks</text>
+<text x="32" y="660" font-size="19" font-weight="750" fill="#163c6a" text-anchor="start">WHY QIANZHI HARNESS?</text>
+<rect x="30" y="674" width="334" height="102" rx="13" fill="#fff" stroke="#dbe3ea" stroke-width="1.4"/>
+<rect x="44" y="690" width="5" height="70" rx="2" fill="#0e7490" stroke="#0e7490" stroke-width="1.4"/>
+<text x="58" y="706" font-size="19" font-weight="700" fill="#0e7490" text-anchor="start">Lightweight by design</text>
+<text x="58" y="731" font-size="13" font-weight="400" fill="#526071" text-anchor="start">3 direct runtime dependencies</text>
+<text x="58" y="750" font-size="13" font-weight="400" fill="#526071" text-anchor="start">No mandatory external service</text>
+<rect x="378" y="674" width="334" height="102" rx="13" fill="#fff" stroke="#dbe3ea" stroke-width="1.4"/>
+<rect x="392" y="690" width="5" height="70" rx="2" fill="#245b9e" stroke="#245b9e" stroke-width="1.4"/>
+<text x="406" y="706" font-size="19" font-weight="700" fill="#245b9e" text-anchor="start">Embed anywhere</text>
+<text x="406" y="731" font-size="13" font-weight="400" fill="#526071" text-anchor="start">Your Python app owns the loop</text>
+<text x="406" y="750" font-size="13" font-weight="400" fill="#526071" text-anchor="start">Choose your model &amp; storage</text>
+<rect x="726" y="674" width="334" height="102" rx="13" fill="#fff" stroke="#dbe3ea" stroke-width="1.4"/>
+<rect x="740" y="690" width="5" height="70" rx="2" fill="#7b4bb1" stroke="#7b4bb1" stroke-width="1.4"/>
+<text x="754" y="706" font-size="19" font-weight="700" fill="#7b4bb1" text-anchor="start">Control every step</text>
+<text x="754" y="731" font-size="13" font-weight="400" fill="#526071" text-anchor="start">Explicit budgets and policies</text>
+<text x="754" y="750" font-size="13" font-weight="400" fill="#526071" text-anchor="start">Checkpoints · no blind replay</text>
+<rect x="1074" y="674" width="334" height="102" rx="13" fill="#fff" stroke="#dbe3ea" stroke-width="1.4"/>
+<rect x="1088" y="690" width="5" height="70" rx="2" fill="#946410" stroke="#946410" stroke-width="1.4"/>
+<text x="1102" y="706" font-size="19" font-weight="700" fill="#946410" text-anchor="start">Open interfaces</text>
+<text x="1102" y="731" font-size="13" font-weight="400" fill="#526071" text-anchor="start">Apache-2.0 SDK</text>
+<text x="1102" y="750" font-size="13" font-weight="400" fill="#526071" text-anchor="start">Optional official MCP + A2A</text>
+<rect x="30" y="791" width="1380" height="43" rx="8" fill="#edf1f5" stroke="#ced8e2" stroke-width="1.4"/>
+<text x="48" y="818" font-size="14" font-weight="600" fill="#475569" text-anchor="start">Host-owned security: identity · authorization · credentials · spending and side effects · sandbox / tenant isolation</text>
 </svg>
