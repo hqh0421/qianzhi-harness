@@ -1,5 +1,22 @@
 """Qianzhi-Harness SDK public surface."""
 
+from qianzhi_harness.agent import Agent, AgentBoundaryError, AgentConfig, AgentDelegation, AgentLimits, AgentResult, AgentRun
+from qianzhi_harness.events import EventSink, EventType, RunEvent
+from qianzhi_harness.graph import (
+    END,
+    ConditionalRoute,
+    GraphBudgetExceeded,
+    GraphCheckpoint,
+    GraphConflictError,
+    GraphError,
+    GraphRecoveryRequired,
+    GraphStore,
+    InMemoryGraphStore,
+    SqliteGraphStore,
+    StateGraph,
+)
+from qianzhi_harness.mcp import MCPConnectionError, MCPConnector, MCPServerConfig
+from qianzhi_harness.toolkit import HostContext, ToolRegistry, function_tool
 from qianzhi_harness.engine import (
     AIMessage,
     AgentLoop,
@@ -51,13 +68,18 @@ from qianzhi_harness.profiles import (
     infer_profile_from_model,
     resolve_profile,
 )
-from qianzhi_harness.runtime import BudgetGuardMiddleware, OpenAICompatibleChatModel, create_harness_loop
+from qianzhi_harness.runtime import BudgetGuardMiddleware, ModelStreamError, OpenAICompatibleChatModel, create_harness_loop
 from qianzhi_harness.sqlite_store import SqliteAgentStore
 
-__version__ = "0.2.0"
+__version__ = "0.3.0.dev0"
 
 __all__ = [
     "__version__",
+    "Agent", "AgentBoundaryError", "AgentConfig", "AgentDelegation", "AgentLimits", "AgentResult", "AgentRun",
+    "ConditionalRoute", "END", "GraphBudgetExceeded", "GraphCheckpoint", "GraphConflictError", "GraphError",
+    "GraphRecoveryRequired", "GraphStore", "InMemoryGraphStore", "SqliteGraphStore", "StateGraph",
+    "MCPConnectionError", "MCPConnector", "MCPServerConfig",
+    "HostContext", "ToolRegistry", "function_tool", "EventSink", "EventType", "RunEvent", "ModelStreamError",
     "AIMessage",
     "AgentLoop",
     "BaseMessage",

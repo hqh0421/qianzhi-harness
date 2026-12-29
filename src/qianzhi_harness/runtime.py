@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 import httpx
 
 from qianzhi_harness.engine import (
-    AIMessage,
     AgentLoop,
+    AIMessage,
     BaseMessage,
     ChatModelBase,
     HarnessHook,
@@ -23,6 +24,7 @@ from qianzhi_harness.engine import (
     to_openai_messages,
     to_openai_tool,
 )
+from qianzhi_harness.engine.streaming import check_stream_abort, emit_delta, emit_reasoning_delta
 from qianzhi_harness.harness import (
     ContextMiddleware,
     PatchToolCallsMiddleware,
@@ -39,11 +41,227 @@ from qianzhi_harness.profiles import ConstraintProfile, ToolBudgetCapMiddleware,
 
 __all__ = [
     "BudgetGuardMiddleware",
+    "ModelStreamError",
     "OpenAICompatibleChatModel",
     "create_harness_loop",
 ]
 
 _RETRYABLE_STATUS = frozenset({408, 409, 429, 500, 502, 503, 504})
+
+class ModelStreamError(RuntimeError):
+    """Incomplete/invalid upstream stream. The request may have executed upstream.
+
+    Error codes are fixed and intentionally contain no upstream payload or URL.
+    Do not automatically replay this class: output or usage may have been billed.
+    """
+
+    def __init__(self, code: str, *, upstream_result_unknown: bool = True, http_status: int | None = None):
+        suffix = "; upstream result may be unknown" if upstream_result_unknown else ""
+        super().__init__(f"Model stream failed: {code}{suffix}")
+        self.code = code
+        self.upstream_result_unknown = upstream_result_unknown
+        self.http_status = http_status
+
+
+_MAX_STREAM_BYTES = 16 * 1024 * 1024
+_MAX_EVENT_BYTES = 1024 * 1024
+_MAX_TOOL_CALLS = 256
+
+
+def _strict_json(text: str) -> Any:
+    def object_pairs(items):
+        out = {}
+        for key, value in items:
+            if key in out:
+                raise ValueError("duplicate JSON key")
+            out[key] = value
+        return out
+
+    def constant(_value):
+        raise ValueError("non-JSON numeric constant")
+
+    result = json.loads(text, object_pairs_hook=object_pairs, parse_constant=constant)
+    # Reject numbers that Python converts to non-finite floats, and escaped
+    # lone surrogates that cannot be represented in UTF-8 wire messages.
+    json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")
+    return result
+
+
+async def _sse_data(response: httpx.Response):
+    """Yield complete SSE data events, with strict UTF-8 and bounded buffering."""
+    pending = bytearray()
+    data: list[str] = []
+    event_bytes = 0
+    total_bytes = 0
+    skip_lf = False
+    first_line = True
+    async for chunk in response.aiter_bytes():
+        check_stream_abort()
+        total_bytes += len(chunk)
+        if total_bytes > _MAX_STREAM_BYTES:
+            raise ModelStreamError("stream_size_limit")
+        if skip_lf and chunk:
+            if chunk.startswith(b"\n"):
+                chunk = chunk[1:]
+            skip_lf = False
+        pending.extend(chunk)
+        while True:
+            match = re.search(rb"[\r\n]", pending)
+            if match is None:
+                if len(pending) + event_bytes > _MAX_EVENT_BYTES:
+                    raise ModelStreamError("event_size_limit")
+                break
+            index = match.start()
+            raw = bytes(pending[:index])
+            separator = pending[index]
+            del pending[:index + 1]
+            if separator == 13:
+                if pending.startswith(b"\n"):
+                    del pending[:1]
+                elif not pending:
+                    skip_lf = True
+            event_bytes += len(raw) + 1
+            if event_bytes > _MAX_EVENT_BYTES:
+                raise ModelStreamError("event_size_limit")
+            try:
+                line = raw.decode("utf-8-sig" if first_line else "utf-8", errors="strict")
+            except UnicodeDecodeError:
+                raise ModelStreamError("invalid_utf8") from None
+            first_line = False
+            if not line:
+                if data:
+                    yield "\n".join(data)
+                data = []
+                event_bytes = 0
+                continue
+            if line.startswith(":"):
+                continue
+            field, _, value = line.partition(":")
+            value = value.removeprefix(" ")
+            if field == "event" and value == "error":
+                raise ModelStreamError("provider_error_event")
+            if field == "data":
+                data.append(value)
+    if pending or data:
+        raise ModelStreamError("truncated_event")
+
+
+class _StreamAccumulator:
+    def __init__(self) -> None:
+        self.content: list[str] = []
+        self.calls: dict[int, dict[str, str]] = {}
+        self.finish: str | None = None
+        self.usage: dict[str, int] | None = None
+        self.done = False
+
+    async def accept(self, raw: str) -> None:
+        if self.done:
+            raise ModelStreamError("event_after_done")
+        if raw.strip() == "[DONE]":
+            self.done = True
+            return
+        try:
+            frame = _strict_json(raw)
+        except (ValueError, RecursionError):
+            raise ModelStreamError("invalid_frame_json") from None
+        if not isinstance(frame, dict) or frame.get("error") is not None:
+            raise ModelStreamError("provider_error_frame")
+        choices = frame.get("choices")
+        if not isinstance(choices, list) or len(choices) > 1:
+            raise ModelStreamError("invalid_choices")
+        if choices:
+            choice = choices[0]
+            if not isinstance(choice, dict) or type(choice.get("index")) is not int or choice["index"] != 0:
+                raise ModelStreamError("invalid_choice_index")
+            if self.finish is not None:
+                raise ModelStreamError("choice_after_finish")
+            delta = choice.get("delta")
+            if not isinstance(delta, dict):
+                raise ModelStreamError("invalid_delta")
+            if delta.get("role") not in (None, "assistant") or delta.get("function_call") is not None:
+                raise ModelStreamError("unsupported_delta")
+            text = delta.get("content")
+            reasoning = delta.get("reasoning_content")
+            if text is not None and not isinstance(text, str):
+                raise ModelStreamError("invalid_content_delta")
+            if reasoning is not None and not isinstance(reasoning, str):
+                raise ModelStreamError("invalid_reasoning_delta")
+            tools = delta.get("tool_calls")
+            if tools is not None:
+                if not isinstance(tools, list):
+                    raise ModelStreamError("invalid_tool_delta")
+                for call in tools:
+                    self._tool_delta(call)
+            finish = choice.get("finish_reason")
+            if finish is not None:
+                if finish not in ("stop", "tool_calls"):
+                    raise ModelStreamError("incomplete_finish")
+                self.finish = finish
+            if text:
+                self.content.append(text)
+                await emit_delta(text)
+            if reasoning:
+                await emit_reasoning_delta(reasoning)
+        if frame.get("usage") is not None:
+            usage = frame["usage"]
+            if self.finish is None or self.usage is not None or not isinstance(usage, dict):
+                raise ModelStreamError("invalid_usage_frame")
+            names = ("prompt_tokens", "completion_tokens", "total_tokens")
+            if any(type(usage.get(name)) is not int or usage[name] < 0 for name in names):
+                raise ModelStreamError("invalid_usage_counts")
+            if usage["total_tokens"] != usage["prompt_tokens"] + usage["completion_tokens"]:
+                raise ModelStreamError("inconsistent_usage_counts")
+            self.usage = dict(zip(("input_tokens", "output_tokens", "total_tokens"), (usage[n] for n in names)))
+        elif not choices:
+            raise ModelStreamError("empty_frame")
+
+    def _tool_delta(self, call: Any) -> None:
+        if not isinstance(call, dict) or type(call.get("index")) is not int:
+            raise ModelStreamError("invalid_tool_index")
+        index = call["index"]
+        if not 0 <= index < _MAX_TOOL_CALLS:
+            raise ModelStreamError("tool_index_limit")
+        if call.get("type") not in (None, "function"):
+            raise ModelStreamError("unsupported_tool_type")
+        function = call.get("function")
+        if function is None:
+            function = {}
+        if not isinstance(function, dict):
+            raise ModelStreamError("invalid_function_delta")
+        partial = self.calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+        for field, fragment in (("id", call.get("id")), ("name", function.get("name")), ("arguments", function.get("arguments"))):
+            if fragment is not None:
+                if not isinstance(fragment, str):
+                    raise ModelStreamError("invalid_tool_fragment")
+                limit = _MAX_EVENT_BYTES if field == "arguments" else 4096
+                if len(partial[field]) + len(fragment) > limit:
+                    raise ModelStreamError("tool_fragment_size_limit")
+                partial[field] += fragment
+
+    def complete(self) -> AIMessage:
+        if not self.done or self.finish is None:
+            raise ModelStreamError("missing_terminal_event")
+        if bool(self.calls) != (self.finish == "tool_calls"):
+            raise ModelStreamError("inconsistent_tool_finish")
+        if set(self.calls) != set(range(len(self.calls))):
+            raise ModelStreamError("missing_tool_index")
+        tool_calls = []
+        ids = set()
+        for i in range(len(self.calls)):
+            call = self.calls[i]
+            if not call["id"] or not call["name"] or call["id"] in ids:
+                raise ModelStreamError("invalid_tool_identity")
+            ids.add(call["id"])
+            try:
+                args = _strict_json(call["arguments"])
+            except (ValueError, RecursionError):
+                raise ModelStreamError("invalid_tool_arguments") from None
+            if not isinstance(args, dict):
+                raise ModelStreamError("invalid_tool_arguments")
+            tool_calls.append({"id": call["id"], "name": call["name"], "args": args})
+        return AIMessage(content="".join(self.content), tool_calls=tool_calls, usage_metadata=self.usage,
+                         response_metadata={"finish_reason": self.finish})
+
 
 
 class OpenAICompatibleChatModel(ChatModelBase):
@@ -63,6 +281,9 @@ class OpenAICompatibleChatModel(ChatModelBase):
         temperature: float = 0.0,
         tools: Sequence[Any] = (),
         client: httpx.AsyncClient | None = None,
+        stream: bool = False,
+        stream_usage: bool = True,
+        trust_env: bool = True,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -72,6 +293,9 @@ class OpenAICompatibleChatModel(ChatModelBase):
         self.temperature = temperature
         self._tools = tuple(tools)
         self._client = client
+        self.stream_enabled = stream
+        self.stream_usage = stream_usage
+        self.trust_env = trust_env
 
     def bind_tools(self, tools: Sequence[Any]) -> OpenAICompatibleChatModel:
         return OpenAICompatibleChatModel(
@@ -83,9 +307,12 @@ class OpenAICompatibleChatModel(ChatModelBase):
             temperature=self.temperature,
             tools=tuple(tools),
             client=self._client,
+            stream=self.stream_enabled,
+            stream_usage=self.stream_usage,
+            trust_env=self.trust_env,
         )
 
-    async def ainvoke(self, messages: list[BaseMessage]) -> AIMessage:
+    def _body(self, messages: list[BaseMessage]) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": self.model,
             "messages": to_openai_messages(messages),
@@ -93,11 +320,17 @@ class OpenAICompatibleChatModel(ChatModelBase):
         }
         if self._tools:
             body["tools"] = [to_openai_tool(t) for t in self._tools]
+        return body
+
+    async def ainvoke(self, messages: list[BaseMessage]) -> AIMessage:
+        if self.stream_enabled:
+            return await self.astream(messages)
+        body = self._body(messages)
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         url = f"{self.base_url}/chat/completions"
 
         owns_client = self._client is None
-        client = self._client or httpx.AsyncClient(timeout=self.timeout)
+        client = self._client or httpx.AsyncClient(timeout=self.timeout, trust_env=self.trust_env)
         try:
             for attempt in range(self.max_retries + 1):
                 try:
@@ -120,6 +353,69 @@ class OpenAICompatibleChatModel(ChatModelBase):
             if owns_client:
                 await client.aclose()
 
+    async def astream(self, messages: list[BaseMessage]) -> AIMessage:
+        """Explicit SSE invocation; separate text/reasoning sinks and strict tool assembly.
+
+        Only connection-establishment errors or an explicit 429 rejection may
+        retry. Any other transport exception leaves the upstream result unknown.
+        A provider must send finish_reason and [DONE]; terminal usage is optional.
+        Injected clients retain their own proxy/TLS policy (trust_env only applies
+        to internally constructed clients).
+        """
+        body = {**self._body(messages), "stream": True}
+        if self.stream_usage:
+            body["stream_options"] = {"include_usage": True}
+        headers = {"Accept": "text/event-stream", "Accept-Encoding": "identity"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        owns_client = self._client is None
+        client = self._client or httpx.AsyncClient(timeout=self.timeout, trust_env=self.trust_env)
+        try:
+            for attempt in range(self.max_retries + 1):
+                check_stream_abort()
+                response_started = False
+                retry_delay = None
+                try:
+                    async with client.stream("POST", f"{self.base_url}/chat/completions", json=body,
+                                             headers=headers) as response:
+                        response_started = True
+                        if response.status_code == 429 and attempt < self.max_retries:
+                            retry = response.headers.get("Retry-After")
+                            retry_delay = min(float(retry) if retry and retry.isdigit() else 0.25 * (2**attempt), 5.0)
+                        else:
+                            if response.status_code not in range(200, 300):
+                                known_rejection = response.status_code in (400, 401, 403, 404, 413, 415, 422, 429)
+                                raise ModelStreamError("upstream_http_failure", upstream_result_unknown=not known_rejection,
+                                                       http_status=response.status_code)
+                            if response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "text/event-stream":
+                                raise ModelStreamError("unexpected_content_type")
+                            if response.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
+                                raise ModelStreamError("unsupported_content_encoding")
+                            result = _StreamAccumulator()
+                            async for raw in _sse_data(response):
+                                check_stream_abort()
+                                await result.accept(raw)
+                                if result.done:
+                                    # DONE is an explicit protocol terminal; do not wait for the server to close.
+                                    check_stream_abort()
+                                    return result.complete()
+                            raise ModelStreamError("missing_terminal_event")
+                except (httpx.ConnectError, httpx.ConnectTimeout):
+                    if response_started:
+                        raise ModelStreamError("stream_transport_failure") from None
+                    if attempt >= self.max_retries:
+                        raise ModelStreamError("connection_failure", upstream_result_unknown=False) from None
+                    retry_delay = 0.25 * (2**attempt)
+                except httpx.RequestError:
+                    raise ModelStreamError("stream_transport_failure") from None
+                if retry_delay is not None:
+                    await asyncio.sleep(min(retry_delay, 5.0))
+                    continue
+            raise ModelStreamError("retries_exhausted")
+        finally:
+            if owns_client:
+                await client.aclose()
+
     @staticmethod
     def _parse_response(data: dict[str, Any]) -> AIMessage:
         choice = (data.get("choices") or [{}])[0]
@@ -127,11 +423,14 @@ class OpenAICompatibleChatModel(ChatModelBase):
         tool_calls: list[dict[str, Any]] = []
         for tc in msg.get("tool_calls") or []:
             fn = tc.get("function") or {}
-            raw_args = fn.get("arguments") or "{}"
+            raw_args = fn.get("arguments")
             try:
-                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-            except json.JSONDecodeError:
-                args = {"_raw": raw_args}
+                parsed = _strict_json(raw_args) if isinstance(raw_args, str) else raw_args
+            except (ValueError, RecursionError):
+                parsed = None
+            # Never map malformed/non-object arguments to an executable empty object.
+            # A fixed JSON-null sentinel also avoids leaking raw upstream arguments.
+            args = parsed if isinstance(parsed, dict) else "null"
             tool_calls.append({"id": tc.get("id") or "", "name": fn.get("name") or "", "args": args})
         usage_raw = data.get("usage")
         usage = (

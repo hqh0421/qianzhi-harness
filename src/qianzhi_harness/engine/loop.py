@@ -25,7 +25,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from inspect import isawaitable
 from typing import Any
 
 from qianzhi_harness.engine.hooks import HarnessHook, apply_hooks
@@ -42,8 +43,24 @@ from qianzhi_harness.engine.middleware import (
     collect_tools,
 )
 from qianzhi_harness.engine.snapshot_failures import save_snapshot_resilient
-from qianzhi_harness.engine.streaming import current_stream_sink
+from qianzhi_harness.engine.streaming import (
+    current_reasoning_sink,
+    current_stream_sink,
+    reset_stream_abort_check,
+    set_stream_abort_check,
+)
 from qianzhi_harness.engine.suspend import SuspendApproval, reset_execution_context, set_execution_context
+from qianzhi_harness.events import (
+    EventSink,
+    EventType,
+    RunEvent,
+    emit_event,
+    new_node_id,
+    reset_model_node,
+    set_model_node,
+    start_observing,
+    stop_observing,
+)
 
 __all__ = ["AgentLoop", "LoopState", "build_agent_loop"]
 
@@ -119,24 +136,45 @@ class AgentLoop:
         )
 
     async def _call_provider(self, request: LoopRequest) -> Any:
-        """真正发出去的那一步：拼 system + 消息，绑工具，调用模型。
+        """Invoke the bound provider; streams aggregate to the same message protocol.
 
-        流式（19/FR-6）：无工具绑定且存在 stream sink 且模型实现了 astream
-        时走流式（文本片段经 sink 透传给 UI）——provider 流式端点不回
-        tool_calls，带工具的轮次必须保持非流式。
+        The legacy provider protocol can return None from astream to opt out.
+        Explicitly disabled adapters retain the normal non-stream path.
         """
         payload: list[Any] = []
         if request.system_message is not None:
             payload.append(request.system_message)
         payload.extend(request.messages)
         model = self.model.bind_tools(list(request.tools)) if request.tools else self.model
-        # 19/FR-6 全轮流式：sink 存在且模型实现 astream 即流式（provider events
-        # 回传 tool_calls 分片聚合，工具轮语义完整）。无 astream 或无 sink 降级。
-        if current_stream_sink() is not None:
-            astream = getattr(model, "astream", None)
-            if callable(astream):
-                return await astream(payload)
-        return await model.ainvoke(payload)
+        node_id = new_node_id()
+        token = set_model_node(node_id)
+        try:
+            await emit_event(EventType.MODEL_START, node_id=node_id)
+            stream_requested = current_stream_sink() is not None or current_reasoning_sink() is not None
+            result = None
+            if stream_requested and getattr(model, "stream_enabled", True):
+                astream = getattr(model, "astream", None)
+                if callable(astream):
+                    result = astream(payload)
+                    if isawaitable(result):
+                        result = await result
+                        if result is None:
+                            raise TypeError("astream returned no message after invocation")
+                    elif result is not None:
+                        raise TypeError("astream must return an awaitable AIMessage or None")
+                    # Only the declared synchronous None opt-out may fall back.
+            if result is None:
+                result = await model.ainvoke(payload)
+            await emit_event(EventType.MODEL_END, node_id=node_id)
+            return result
+        except asyncio.CancelledError:
+            await emit_event(EventType.MODEL_CANCELLED, node_id=node_id)
+            raise
+        except Exception:
+            await emit_event(EventType.MODEL_ERROR, node_id=node_id)
+            raise
+        finally:
+            reset_model_node(token)
 
     async def _agent_step(self, state: dict[str, Any]) -> dict[str, Any]:
         request = apply_hooks(self._request_for(state), self.hooks)
@@ -202,8 +240,41 @@ class AgentLoop:
         decisions: dict[str, dict[str, Any]] | None,
         step: int,
     ) -> Any:
+        node_id = new_node_id()
+        try:
+            await emit_event(EventType.TOOL_START, node_id=node_id)
+            outcome = await self._invoke_tool_inner(call, state, decisions, step)
+            messages = outcome.messages if isinstance(outcome, StateUpdate) else (outcome,)
+            failed = any(isinstance(m, ToolMessage) and m.status == "error" for m in messages)
+            await emit_event(EventType.TOOL_ERROR if failed else EventType.TOOL_END, node_id=node_id)
+            return outcome
+        except SuspendApproval:
+            await emit_event(EventType.TOOL_SUSPENDED, node_id=node_id)
+            raise
+        except asyncio.CancelledError:
+            await emit_event(EventType.TOOL_CANCELLED, node_id=node_id)
+            raise
+        except Exception:
+            await emit_event(EventType.TOOL_ERROR, node_id=node_id)
+            raise
+
+    async def _invoke_tool_inner(
+        self,
+        call: dict[str, Any],
+        state: dict[str, Any],
+        decisions: dict[str, dict[str, Any]] | None,
+        step: int,
+    ) -> Any:
         name = str(call.get("name") or "")
         call_id = str(call.get("id") or "")
+        arguments = call.get("args")
+        if not isinstance(arguments, dict):
+            return StateUpdate(messages=(ToolMessage(
+                content="Invalid tool arguments: expected a JSON object. Retry with valid arguments.",
+                tool_call_id=call_id,
+                name=name or "unknown",
+                status="error",
+            ),))
         tool = self.tools_by_name.get(name)
         if tool is None:
             if self.soft_tool_errors:
@@ -221,9 +292,6 @@ class AgentLoop:
                     )
                 )
             raise ValueError(f"Model requested an unknown tool: {name!r}")
-        arguments = call.get("args")
-        if not isinstance(arguments, dict):
-            arguments = {}
         token = set_execution_context(
             decisions=decisions or {}, call_id=call_id, step=step
         )
@@ -240,6 +308,70 @@ class AgentLoop:
     # -------------------------------------------------------------- 对外接口
 
     async def ainvoke(
+        self,
+        value,
+        config,
+        *,
+        abort_signal: Any = None,
+        event_sink: EventSink | None = None,
+    ) -> dict[str, Any]:
+        """Run the loop with an optional run-local, metadata-only event observer."""
+        emitter, token, node_token = start_observing(event_sink)
+        abort_token = set_stream_abort_check(abort_signal.check if abort_signal is not None else None)
+        try:
+            await emit_event(EventType.RUN_START)
+            result = await self._ainvoke_impl(value, config, abort_signal=abort_signal)
+            await emit_event(EventType.RUN_SUSPENDED if result.get("__interrupt__") else EventType.RUN_END)
+            return result
+        except asyncio.CancelledError:
+            await emit_event(EventType.RUN_CANCELLED)
+            raise
+        except Exception:
+            await emit_event(EventType.RUN_ERROR)
+            raise
+        finally:
+            reset_stream_abort_check(abort_token)
+            stop_observing(emitter, token, node_token)
+
+    async def astream_events(self, value, config, *, abort_signal: Any = None,
+                             buffer_size: int = 128) -> AsyncIterator[RunEvent]:
+        """Execute and yield metadata events with bounded backpressure.
+
+        Exhaust the iterator to propagate run exceptions; close it explicitly
+        (e.g. contextlib.aclosing) to cancel early. Final state is available in
+        the checkpointer; use ainvoke with an event_sink for a direct result.
+        """
+        if type(buffer_size) is not int or buffer_size < 1:
+            raise ValueError("buffer_size must be a positive integer")
+        queue: asyncio.Queue[RunEvent | None] = asyncio.Queue(maxsize=buffer_size)
+        closing = False
+
+        async def observe(event: RunEvent) -> None:
+            if not closing:
+                await queue.put(event)
+
+        async def run() -> None:
+            try:
+                await self.ainvoke(value, config, abort_signal=abort_signal, event_sink=observe)
+            finally:
+                if not closing:
+                    await queue.put(None)
+
+        task = asyncio.create_task(run())
+        try:
+            while True:
+                event = await queue.get()
+                if event is None:
+                    await task
+                    return
+                yield event
+        finally:
+            closing = True
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _ainvoke_impl(
         self,
         value,
         config,

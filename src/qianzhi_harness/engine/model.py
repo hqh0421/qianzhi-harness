@@ -34,8 +34,8 @@ class ChatModelBase(ABC):
     def astream(self, messages: list[BaseMessage]):
         """可选流式协议：逐片段经 stream sink 透传，返回聚合 ``AIMessage``。
 
-        默认 ``None``——循环据此降级到 ``ainvoke``（非流式）。实现约束：
-        **带工具绑定的调用不得走流式**（provider 流式端点只回传文本 delta，
-        不回 tool_calls），循环侧只在无工具绑定轮启用。
+        默认同步返回 ``None`` 表示不支持原生流式。支持流式的适配器须聚合
+        完整的 ``AIMessage``（包括完整工具参数），在明确的协议终止后才返回。
+        不应在流中途执行工具或自动重放未知结果。
         """
         return None

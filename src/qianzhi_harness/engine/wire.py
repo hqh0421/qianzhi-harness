@@ -158,7 +158,15 @@ def _parameters(tool) -> dict:
     if override is not None:
         # 工具显式声明的 schema 优先：它可能刻意收窄或改造 Pydantic 的输出。
         return deepcopy(override)
-    schema = tool.args_schema.model_json_schema()
+    # HostTool owns the runtime contract: its generated provider schema closes
+    # named object fields to match validation, including zero-argument tools.
+    # Retain compatibility for older duck-typed host adapters.
+    schema = getattr(tool, "tool_call_schema", None)
+    if not isinstance(schema, dict):
+        args_schema = getattr(tool, "args_schema", None)
+        schema = args_schema.model_json_schema() if args_schema is not None else {
+            "type": "object", "properties": {}, "additionalProperties": False,
+        }
     inlined = _inline(schema, schema.get("$defs") or {}, seen=frozenset())
     for key in ("$defs", "title", "description"):
         inlined.pop(key, None)

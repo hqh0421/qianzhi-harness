@@ -12,9 +12,10 @@ from __future__ import annotations
 
 import contextvars
 from collections.abc import Awaitable, Callable
-from typing import Union
 
-DeltaSink = Callable[[str], Union[None, Awaitable[None]]]
+from qianzhi_harness.events import EventType, emit_model_delta
+
+DeltaSink = Callable[[str], None | Awaitable[None]]
 
 _sink_var: contextvars.ContextVar[DeltaSink | None] = contextvars.ContextVar("qianzhi_stream_sink", default=None)
 _reasoning_sink_var: contextvars.ContextVar[DeltaSink | None] = contextvars.ContextVar(
@@ -50,6 +51,7 @@ def current_reasoning_sink() -> DeltaSink | None:
 
 async def emit_delta(text: str) -> None:
     """向当前正文 sink 推一个文本片段；无 sink 时零开销直返。"""
+    await emit_model_delta(EventType.MODEL_DELTA, text)
     sink = current_stream_sink()
     if sink is None or not text:
         return
@@ -60,9 +62,29 @@ async def emit_delta(text: str) -> None:
 
 async def emit_reasoning_delta(text: str) -> None:
     """向当前思考 sink 推一个推理片段；无 sink 时零开销直返。"""
+    await emit_model_delta(EventType.MODEL_REASONING_DELTA, text)
     sink = current_reasoning_sink()
     if sink is None or not text:
         return
     result = sink(text)
     if hasattr(result, "__await__"):
         await result
+
+
+_abort_check_var: contextvars.ContextVar[Callable[[], None] | None] = contextvars.ContextVar(
+    "qianzhi_stream_abort_check", default=None
+)
+
+
+def set_stream_abort_check(check: Callable[[], None] | None):
+    return _abort_check_var.set(check)
+
+
+def reset_stream_abort_check(token) -> None:
+    _abort_check_var.reset(token)
+
+
+def check_stream_abort() -> None:
+    check = _abort_check_var.get()
+    if check is not None:
+        check()
