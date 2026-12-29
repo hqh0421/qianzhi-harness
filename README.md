@@ -4,7 +4,7 @@
 
 > **An embeddable Python agent runtime and harness SDK.**
 
-`v0.4.0.dev3` · Development candidate · Python 3.11+ · [Apache-2.0](LICENSE)
+`v0.4.0.dev4` · Development candidate · Python 3.11+ · [Apache-2.0](LICENSE)
 
 qianzhi-harness extracts the execution core from the [Qianzhi](https://github.com/hqh0421/qianzhi) AgentOS platform. Designed for lightweight, ordered, in-process execution. Its core depends on pydantic, httpx and aiosqlite, plus the typing-extensions backport on Python 3.11. Build agents with explicit orchestration and recovery primitives against Ollama, OpenAI-compatible endpoints or a custom model adapter without deploying PostgreSQL, Redis or a heavyweight orchestration service.
 
@@ -48,7 +48,7 @@ The SDK supplies execution and recovery primitives, not an enterprise service, t
 | :--- | :--- |
 | engine/ | Lightweight linear execution core: AgentLoop, build_agent_loop, wire.py (cache-friendly messages), messages.py, ChatModelBase, HostTool, HarnessHook / HookPatch, Middleware, SuspendApproval / request_approval, InMemoryAgentStore |
 | harness/ | Five-layer deterministic assembly: HarnessStack, LAYER_ORDER, build_harness_stack, describe_stack, PatchToolCallsMiddleware, ContextMiddleware, SummarizationMiddleware, tiered step budgets and stall detection |
-| runtime.py | Ready-to-use runtime: OpenAICompatibleChatModel (httpx.AsyncClient, bounded backoff for selected network failures and HTTP 408/409/429/500/502/503/504), BudgetGuardMiddleware (soft-limit finishing hint, repetition/oscillation breaker), create_harness_loop |
+| runtime.py | Ready-to-use runtime: OpenAICompatibleChatModel (httpx.AsyncClient, legacy retries or opt-in pre-dispatch-only retry policy), BudgetGuardMiddleware (soft-limit finishing hint, repetition/oscillation breaker), create_harness_loop |
 | sqlite_store.py | SqliteAgentStore: asynchronous SQLite (WAL) snapshots, approval suspension and time-travel storage |
 | profiles.py | Three model profiles: ConstraintProfile, ProfileConfig, ToolBudgetCapMiddleware, infer_profile_from_model, resolve_profile |
 | guardrails.py | GuardrailMiddleware, GuardrailVerdict, TripwireTriggered (raise and abort_message short-circuit modes) |
@@ -237,6 +237,25 @@ result = await agent.run("Research with approved tools", event_sink=events.appen
 Set a host-owned cooperative signal (synchronous `check()` raises `asyncio.CancelledError`) or cancel the awaiting asyncio task. The engine checks before dispatch, including after observer callbacks and argument validation, at model retry boundaries and before completion. Already-started blocking host callbacks may finish; cancellation does not undo external effects or guarantee transport interruption. No automatic replay or legacy fallback is introduced. The high-level Agent still uses local in-memory checkpoints; composed durable restart/resume and raw text SSE are separate future work. A host that has caught an earlier task cancellation must explicitly clear that cancellation (`Task.uncancel()` when appropriate) or start a new task before starting another Agent run; an outstanding cancellation count is treated conservatively.
 
 For hosts that require all-or-none pre-dispatch validation of a model's tool batch, see [strict tool batches](docs/strict-tool-batches.md). This opt-in does not provide a distributed transaction or replace host authorization.
+
+## Native model retry policy
+
+For metered or consequential model requests, explicitly select the conservative policy:
+
+```python
+from qianzhi_harness import OpenAICompatibleChatModel
+
+model = OpenAICompatibleChatModel(
+    retry_policy="pre_dispatch_only",
+    max_retries=1,  # at most one retry after a confirmed connection/pool failure
+)
+```
+
+Both regular JSON and native SSE calls honor the policy, including after `bind_tools()`. Only a transport-reported `ConnectError`, `ConnectTimeout` or `PoolTimeout` before response headers can trigger bounded retry. Read/write failures, protocol failures, and all HTTP responses (including 429 and 5xx) do not trigger automatic replay. Response-reading/parsing errors also do not trigger a retry. A connection-class error when response headers have arrived or client event hooks obscure the phase is treated as uncertain; event hooks therefore conservatively disable connection retries. Cancellation is checked before retry backoff and each safe-policy attempt. SSE still requires a valid finish reason and `[DONE]`.
+
+The default `retry_policy="legacy"` is retained for compatibility: non-streaming calls may retry read/write timeouts and HTTP 408/409/429/500/502/503/504; native SSE may retry connection failures and explicit 429 responses. **Legacy retries may repeat already-dispatched work and incur additional charges.**
+
+Safe mode disables HTTPX redirect following and client authentication challenge flows for these requests, preserving explicit API-key/header authentication. Use a trusted client/transport that reports failure phases faithfully; custom transports, hooks, proxies and gateways may otherwise hide dispatch or perform their own replays. See [HTTPX exception classes](https://www.python-httpx.org/exceptions/) and [timeouts](https://www.python-httpx.org/advanced/timeouts/). This is an SDK retry policy, not a supplier receipt, settlement guarantee or exactly-once contract. HTTP status and stream error metadata describe protocol observations, not proof that no charge occurred. Hosts own admission, usage reconciliation and any contract-authorized retry outside the SDK.
 
 ## Repository layout
 

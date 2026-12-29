@@ -4,7 +4,7 @@
 
 > **轻量、可嵌入的 Python Agent 运行时与 Harness SDK。**
 
-`v0.4.0.dev3` · 开发候选 · Python 3.11+ · [Apache-2.0](LICENSE)
+`v0.4.0.dev4` · 开发候选 · Python 3.11+ · [Apache-2.0](LICENSE)
 
 `qianzhi-harness` 抽离自千智（[Qianzhi](https://github.com/hqh0421/qianzhi)）AgentOS 平台的执行内核，专注于**轻量、有序执行与进程内集成**：无需部署 PostgreSQL、Redis 或重型服务编排，核心依赖 `pydantic`、`httpx` 与 `aiosqlite`（Python 3.11 另需 `typing-extensions` 类型兼容包），即可直连 Ollama、OpenAI 兼容端点或自定义模型适配器，构建具备明确执行与恢复原语的 Agent 应用。
 
@@ -48,7 +48,7 @@ Harness 是执行与恢复 SDK，不是企业服务端、租户隔离或工具�
 | :--- | :--- |
 | `engine/` | 轻薄线性执行内核：`AgentLoop`、`build_agent_loop`、`wire.py`（缓存友好报文）、`messages.py`、`ChatModelBase`、`HostTool`、`HarnessHook` / `HookPatch`、`Middleware`、`SuspendApproval` / `request_approval`、`InMemoryAgentStore` |
 | `harness/` | 五层确定性装配：`HarnessStack`、`LAYER_ORDER`、`build_harness_stack`、`describe_stack`、`PatchToolCallsMiddleware`、`ContextMiddleware`、`SummarizationMiddleware`、任务分档步数预算与停滞检测 |
-| `runtime.py` | 开箱即用运行时：`OpenAICompatibleChatModel`（基于 `httpx.AsyncClient`，对部分网络错误及 HTTP `408/409/429/500/502/503/504` 有界退避重试）、`BudgetGuardMiddleware`（软限收尾提示与重复/振荡熔断）、`create_harness_loop` |
+| `runtime.py` | 开箱即用运行时：`OpenAICompatibleChatModel`（基于 `httpx.AsyncClient`，兼容旧重试策略或显式选择仅派发前重试）、`BudgetGuardMiddleware`（软限收尾提示与重复/振荡熔断）、`create_harness_loop` |
 | `sqlite_store.py` | `SqliteAgentStore`：异步 SQLite（WAL）快照、审批挂起与时间旅行存储 |
 | `profiles.py` | 三档模型配置：`ConstraintProfile`、`ProfileConfig`、`ToolBudgetCapMiddleware`、`infer_profile_from_model`、`resolve_profile` |
 | `guardrails.py` | `GuardrailMiddleware`、`GuardrailVerdict`、`TripwireTriggered`（支持 `raise` 与 `abort_message` 短路熔断） |
@@ -237,6 +237,25 @@ result = await agent.run("使用已授权工具开展研究", event_sink=events.
 宿主可设置协作式取消信号（同步 `check()` 抛出 `asyncio.CancelledError`），或取消等待该运行的 asyncio 任务。内核在实际派发前（包括观察器回调及参数校验后）、模型重试及完成前检查取消。已开始的阻塞宿主回调仍可能完成；取消不撤回外部副作用，不保证强制中断传输。不增加自动重放或旧运行时回退。高层 Agent 仍使用本地内存快照；组合持久化重启续跑和正文 SSE 属于后续独立工作。 宿主若此前捕获了任务取消，应在适当情况下显式清除取消状态（`Task.uncancel()`）或创建新任务后再启动 Agent；未清除的取消计数会被保守视为仍需停止。
 
 如宿主需要在整批模型工具调用中预先拒绝可确认的非法请求，可显式启用[严格工具批次预检](docs/strict-tool-batches.md)。它不提供跨工具事务，也不替代宿主权限判断。
+
+## 原生模型重试策略
+
+涉及计费或关键业务的模型调用，建议显式选择保守策略：
+
+```python
+from qianzhi_harness import OpenAICompatibleChatModel
+
+model = OpenAICompatibleChatModel(
+    retry_policy="pre_dispatch_only",
+    max_retries=1,  # 仅确认连接或连接池失败时，最多额外重试一次
+)
+```
+
+普通 JSON 和原生 SSE 调用均遵循此策略，`bind_tools()` 后也保留。仅在接收响应头前、传输层报告 `ConnectError`、`ConnectTimeout` 或 `PoolTimeout` 时允许有界重试。读取/写入异常、协议异常、任何 HTTP 响应（包括 429 和 5xx）均不自动重放；响应读取/解析失败也不重试。响应头已经到达，或客户端事件钩子使异常阶段不可确认时，连接类错误同样按不确定结果处理，因此配置事件钩子时保守关闭连接重试。退避前及每次安全模式尝试前检查取消。SSE 仍需合法 finish reason 与 `[DONE]`。
+
+默认 `retry_policy="legacy"` 保持兼容：非流式调用可能重试读写超时以及 HTTP 408/409/429/500/502/503/504；原生 SSE 可能重试连接失败和明确的 429 响应。**旧重试策略可能重复已派发请求并增加费用。**
+
+安全模式为当前请求禁用 HTTPX 自动重定向与客户端认证挑战重放，显式 API Key/请求头认证仍有效。宿主需使用能够如实报告故障阶段的可信客户端及传输层；自定义传输、钩子、代理和网关可能隐藏派发阶段或自行重放。参见 [HTTPX 异常定义](https://www.python-httpx.org/exceptions/) 和 [超时定义](https://www.python-httpx.org/advanced/timeouts/)。这是 SDK 重试策略，不是供应商回执、结算保证或 exactly-once 合同。HTTP 状态与流式异常元数据描述协议观测，不能据此认定未收费。宿主负责请求准入、实际用量对账和 SDK 外基于真实合同授权的重试。
 
 ## 目录结构
 
