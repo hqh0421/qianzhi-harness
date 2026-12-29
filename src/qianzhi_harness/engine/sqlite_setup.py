@@ -13,7 +13,7 @@ import math
 import sqlite3
 from pathlib import Path
 
-import aiosqlite
+from qianzhi_harness.engine.sqlite_connection import sqlite_connection
 
 
 async def setup_sqlite_schema(
@@ -28,7 +28,7 @@ async def setup_sqlite_schema(
     path.parent.mkdir(parents=True, exist_ok=True)
     for attempt in range(attempts):
         try:
-            async with aiosqlite.connect(path, timeout=busy_timeout_s) as db:
+            async with sqlite_connection(path, timeout=busy_timeout_s) as db:
                 await db.executescript(ddl)
                 await db.commit()
             return

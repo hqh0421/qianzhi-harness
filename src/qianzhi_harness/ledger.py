@@ -20,6 +20,7 @@ import aiosqlite
 from pydantic import BaseModel
 
 from qianzhi_harness.engine.middleware import ToolScope
+from qianzhi_harness.engine.sqlite_connection import sqlite_connection
 from qianzhi_harness.engine.sqlite_setup import setup_sqlite_schema
 from qianzhi_harness.engine.tools import HostTool, _json_value
 
@@ -203,7 +204,7 @@ class SqliteExecutionLedger:
 
     async def claim(self, binding: OperationBinding) -> OperationReceipt | None:
         """Atomic host-only claim. None permits dispatch, a receipt prevents dispatch."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with sqlite_connection(self.db_path) as db:
             await db.execute("PRAGMA synchronous=FULL")
             await db.execute("BEGIN IMMEDIATE")
             row = await self._lookup(db, binding)
@@ -225,7 +226,7 @@ class SqliteExecutionLedger:
     async def record_receipt(self, binding: OperationBinding, receipt: OperationReceipt) -> None:
         if type(receipt) is not OperationReceipt or receipt.binding != binding:
             raise OperationConflict("Receipt is not bound to the claimed operation")
-        async with aiosqlite.connect(self.db_path) as db:
+        async with sqlite_connection(self.db_path) as db:
             await db.execute("PRAGMA synchronous=FULL")
             await db.execute("BEGIN IMMEDIATE")
             row = await self._lookup(db, binding)
@@ -257,7 +258,7 @@ class SqliteExecutionLedger:
         Host must coordinate any live worker before reconciliation. Do not
         expose this API or arbitrary endpoint selection to the model.
         """
-        async with aiosqlite.connect(self.db_path) as db:
+        async with sqlite_connection(self.db_path) as db:
             row = await self._lookup(db, binding)
             if row is None:
                 raise OperationConflict("No claimed operation exists")

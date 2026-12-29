@@ -15,6 +15,8 @@ Use **durable_tool** rather than a plain HostTool for an operation whose result 
 
 The host must authorize both execution and disclosure each time. Revocation after a downstream commit cannot undo the effect but must prevent disclosure. The ledger stores minimal result text, not raw arguments: configure private storage access and retention. Use a business domain key and verify downstream idempotency where supported. Ordinary HostTool and protocol adapters still require their own host-managed idempotency; this feature is opt-in. A timeout/cancellation cannot undo an external action. SQLite is not distributed fencing or high availability, and this does not guarantee exactly-once external delivery. A destructive change to the ledger or a different business key defeats its deduplication boundary.
 
+When an SDK SQLite operation is cancelled, the connection is still acquired or closed cooperatively before cancellation returns. Uncommitted work is rolled back by close; a commit already performed remains durable. Cancellation therefore does not authorize another dispatch and may take longer than the requested timeout while the local SQLite worker finishes. There is no forced termination of blocked SQLite or OS operations.
+
 Run the self-contained synthetic example:
 
     python examples/durable_tool.py

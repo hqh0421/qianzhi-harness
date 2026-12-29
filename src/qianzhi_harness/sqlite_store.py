@@ -13,6 +13,8 @@ from typing import Any
 
 import aiosqlite
 
+from qianzhi_harness.engine.sqlite_connection import sqlite_connection
+
 from qianzhi_harness.engine.approvals import (
     ApprovalError, ApprovalRecoveryRequired, ApprovalResume, build_resume, prepare_pending, validate_decisions,
 )
@@ -86,7 +88,7 @@ class SqliteAgentStore:
     ) -> str:
         checkpoint_id = uuid.uuid4().hex
         payload = json.dumps(_state_payload(state), ensure_ascii=False)
-        async with aiosqlite.connect(self.db_path) as db:
+        async with sqlite_connection(self.db_path) as db:
             await db.execute(
                 "INSERT INTO qz_agent_snapshots "
                 "(thread_id, checkpoint_id, step, next_step, schema_version, state_json) "
@@ -103,7 +105,7 @@ class SqliteAgentStore:
         return checkpoint_id
 
     async def load_latest(self, thread_id: str) -> StoredSnapshot | None:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with sqlite_connection(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 "SELECT checkpoint_id FROM qz_agent_thread_latest WHERE thread_id = ?",
@@ -123,7 +125,7 @@ class SqliteAgentStore:
         snap = await self._load_by_checkpoint(thread_id, checkpoint_id)
         if snap is None:
             raise ValueError(f"Rewind target snapshot not found: thread={thread_id} checkpoint={checkpoint_id}")
-        async with aiosqlite.connect(self.db_path) as db:
+        async with sqlite_connection(self.db_path) as db:
             await db.execute(
                 "INSERT INTO qz_agent_thread_latest (thread_id, checkpoint_id, updated_at) "
                 "VALUES (?, ?, datetime('now')) "
@@ -134,7 +136,7 @@ class SqliteAgentStore:
         return snap
 
     async def list_snapshots(self, thread_id: str, *, limit: int = 200) -> list[StoredSnapshot]:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with sqlite_connection(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 "SELECT thread_id, checkpoint_id, step, next_step, state_json, created_at "
@@ -169,7 +171,7 @@ class SqliteAgentStore:
                 "FROM qz_agent_snapshots WHERE thread_id = ? AND checkpoint_id = ?"
             )
             params = (thread_id, checkpoint_id)
-        async with aiosqlite.connect(self.db_path) as db:
+        async with sqlite_connection(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(sql, params) as cur:
                 row = await cur.fetchone()
@@ -185,7 +187,7 @@ class SqliteAgentStore:
         )
 
     async def delete_thread(self, thread_id: str) -> None:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with sqlite_connection(self.db_path) as db:
             await db.execute("DELETE FROM qz_agent_snapshots WHERE thread_id = ?", (thread_id,))
             await db.execute("DELETE FROM qz_agent_thread_latest WHERE thread_id = ?", (thread_id,))
             await db.execute("DELETE FROM qz_agent_pending_approvals WHERE thread_id = ?", (thread_id,))
@@ -193,7 +195,7 @@ class SqliteAgentStore:
             await db.commit()
 
     async def approval_state(self, thread_id: str) -> str | None:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with sqlite_connection(self.db_path) as db:
             async with db.execute(
                 "SELECT phase FROM qz_agent_approval_rounds WHERE thread_id=?", (thread_id,),
             ) as cur:
@@ -212,7 +214,7 @@ class SqliteAgentStore:
         pending = prepare_pending(payloads)
         checkpoint_id = uuid.uuid4().hex
         payload = json.dumps(_state_payload(state), ensure_ascii=False, allow_nan=False)
-        async with aiosqlite.connect(self.db_path) as db:
+        async with sqlite_connection(self.db_path) as db:
             await db.execute("PRAGMA synchronous=FULL")
             await db.execute("BEGIN IMMEDIATE")
             async with db.execute(
@@ -260,7 +262,7 @@ class SqliteAgentStore:
         self, thread_id: str, checkpoint_id: str, decisions: dict[str, dict[str, Any]],
     ) -> ApprovalResume:
         """Validate the entire batch and claim final replay in one SQLite transaction."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with sqlite_connection(self.db_path) as db:
             await db.execute("PRAGMA synchronous=FULL")
             await db.execute("BEGIN IMMEDIATE")
             async with db.execute(
@@ -300,7 +302,7 @@ class SqliteAgentStore:
         call_id = str(payload.get("call_id") or "")
         if not call_id:
             raise ValueError("Pending approval payload requires call_id")
-        async with aiosqlite.connect(self.db_path) as db:
+        async with sqlite_connection(self.db_path) as db:
             await db.execute(
                 "INSERT INTO qz_agent_pending_approvals (thread_id, call_id, payload_json) "
                 "VALUES (?, ?, ?) ON CONFLICT(thread_id, call_id) DO UPDATE SET "
@@ -310,7 +312,7 @@ class SqliteAgentStore:
             await db.commit()
 
     async def load_pending_approvals(self, thread_id: str) -> dict[str, dict[str, Any]]:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with sqlite_connection(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 "SELECT call_id, payload_json FROM qz_agent_pending_approvals "
@@ -324,7 +326,7 @@ class SqliteAgentStore:
         raise ApprovalError("Use AgentLoop resume with approval tokens; raw decision recording is disabled")
 
     async def clear_pending_approvals(self, thread_id: str) -> None:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with sqlite_connection(self.db_path) as db:
             await db.execute("DELETE FROM qz_agent_pending_approvals WHERE thread_id = ?", (thread_id,))
             await db.execute("DELETE FROM qz_agent_approval_rounds WHERE thread_id=?", (thread_id,))
             await db.commit()
