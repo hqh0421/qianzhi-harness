@@ -19,6 +19,7 @@ from typing import Any
 import aiosqlite
 from pydantic import BaseModel
 
+from qianzhi_harness.engine.sqlite_setup import setup_sqlite_schema
 from qianzhi_harness.engine.middleware import ToolScope
 from qianzhi_harness.engine.tools import HostTool
 
@@ -157,10 +158,7 @@ class SqliteExecutionLedger:
             raise ValueError("Execution ledger requires persistent SQLite")
 
     async def setup(self) -> None:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.executescript(_DDL)
-            await db.commit()
+        await setup_sqlite_schema(self.db_path, _DDL)
 
     @staticmethod
     async def _lookup(db: aiosqlite.Connection, binding: OperationBinding) -> Any:

@@ -16,6 +16,7 @@ import aiosqlite
 from qianzhi_harness.engine.approvals import (
     ApprovalError, ApprovalRecoveryRequired, ApprovalResume, build_resume, prepare_pending, validate_decisions,
 )
+from qianzhi_harness.engine.sqlite_setup import setup_sqlite_schema
 from qianzhi_harness.engine.checkpoint import (
     SNAPSHOT_SCHEMA_VERSION,
     StoredSnapshot,
@@ -73,10 +74,7 @@ class SqliteAgentStore:
         self.db_path = Path(db_path)
 
     async def setup(self) -> None:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.executescript(_DDL)
-            await db.commit()
+        await setup_sqlite_schema(self.db_path, _DDL)
 
     async def save_snapshot(
         self,
