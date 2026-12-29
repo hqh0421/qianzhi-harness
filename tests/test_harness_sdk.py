@@ -10,13 +10,13 @@ import pytest
 from pydantic import BaseModel
 
 from qianzhi_harness import (
+    LAYER_ORDER,
     AIMessage,
     BaseMessage,
     ChatModelBase,
     ContextMiddleware,
     HostTool,
     HumanMessage,
-    LAYER_ORDER,
     Middleware,
     ModelCall,
     OpenAICompatibleChatModel,
@@ -28,6 +28,7 @@ from qianzhi_harness import (
     create_harness_loop,
     request_approval,
 )
+from qianzhi_harness.engine import to_openai_tool
 
 
 class _ScriptedModel(ChatModelBase):
@@ -45,6 +46,26 @@ class _ScriptedModel(ChatModelBase):
 
 class _EchoArgs(BaseModel):
     query: str
+
+
+def test_tool_schema_keeps_title_arguments_but_strips_schema_titles() -> None:
+    class Book(BaseModel):
+        title: str
+
+    class Shelf(BaseModel):
+        title: str
+        book: Book
+
+    tool = HostTool(name="add_shelf", args_schema=Shelf)
+    params = to_openai_tool(tool)["function"]["parameters"]
+    assert params["required"] == ["title", "book"]
+    assert "title" not in params
+    assert params["properties"]["title"] == {"type": "string"}
+    assert params["properties"]["book"] == {
+        "type": "object",
+        "properties": {"title": {"type": "string"}},
+        "required": ["title"],
+    }
 
 
 def test_harness_stack_order_and_patch_tool_calls() -> None:

@@ -176,7 +176,16 @@ def _inline(node, defs: dict, *, seen: frozenset):
                 rest = {key: value for key, value in node.items() if key != "$ref"}
                 # 兄弟键（description 等）排在展开后的目标之后，与上游一致。
                 return {**target, **_inline(rest, defs, seen=seen)}
-        return {key: _inline(value, defs, seen=seen) for key, value in node.items() if key not in _STRIP_KEYS}
+        result = {}
+        for key, value in node.items():
+            if key in _STRIP_KEYS:
+                continue
+            if key == "properties" and isinstance(value, dict):
+                # properties 的键是参数名，只有参数的 schema 才需要剥掉 title。
+                result[key] = {name: _inline(prop, defs, seen=seen) for name, prop in value.items()}
+            else:
+                result[key] = _inline(value, defs, seen=seen)
+        return result
     if isinstance(node, list):
         return [_inline(item, defs, seen=seen) for item in node]
     return node
