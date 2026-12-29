@@ -4,7 +4,7 @@
 
 > **轻量、可嵌入的 Python Agent 运行时与 Harness SDK。**
 
-`v0.4.0.dev4` · 开发候选 · Python 3.11+ · [Apache-2.0](LICENSE)
+`v0.4.0.dev5` · 开发候选 · Python 3.11+ · [Apache-2.0](LICENSE)
 
 `qianzhi-harness` 抽离自千智（[Qianzhi](https://github.com/hqh0421/qianzhi)）AgentOS 平台的执行内核，专注于**轻量、有序执行与进程内集成**：无需部署 PostgreSQL、Redis 或重型服务编排，核心依赖 `pydantic`、`httpx` 与 `aiosqlite`（Python 3.11 另需 `typing-extensions` 类型兼容包），即可直连 Ollama、OpenAI 兼容端点或自定义模型适配器，构建具备明确执行与恢复原语的 Agent 应用。
 
@@ -256,6 +256,49 @@ model = OpenAICompatibleChatModel(
 默认 `retry_policy="legacy"` 保持兼容：非流式调用可能重试读写超时以及 HTTP 408/409/429/500/502/503/504；原生 SSE 可能重试连接失败和明确的 429 响应。**旧重试策略可能重复已派发请求并增加费用。**
 
 安全模式为当前请求禁用 HTTPX 自动重定向与客户端认证挑战重放，显式 API Key/请求头认证仍有效。宿主需使用能够如实报告故障阶段的可信客户端及传输层；自定义传输、钩子、代理和网关可能隐藏派发阶段或自行重放。参见 [HTTPX 异常定义](https://www.python-httpx.org/exceptions/) 和 [超时定义](https://www.python-httpx.org/advanced/timeouts/)。这是 SDK 重试策略，不是供应商回执、结算保证或 exactly-once 合同。HTTP 状态与流式异常元数据描述协议观测，不能据此认定未收费。宿主负责请求准入、实际用量对账和 SDK 外基于真实合同授权的重试。
+
+## 宿主可信模型派发（开发候选）
+
+在既有逻辑模型调用边界，可按单次运行显式安装必须成功的宿主准入与终态回调；没有新增第二执行循环，也不是内置计费引擎。
+
+```python
+from qianzhi_harness import ModelDispatchHooks
+
+# host_admit 与 host_terminal 为应用宿主的可信回调。
+# host_admit(context) 只有返回真正的 True 才允许该逻辑调用。
+# host_terminal(outcome) 负责记录/回查本次观测结果，并返回 None。
+hooks = ModelDispatchHooks(authorize=host_admit, terminal=host_terminal)
+result = await agent.run("使用已授权工具", dispatch_hooks=hooks)
+# new_run(...)、AgentRun.run(...)、AgentLoop.ainvoke(...)
+# 和 AgentLoop.astream_events(...) 也支持。
+```
+
+`ModelDispatchContext` 包含不透明的 `run_id`、`invocation_id`、`parent_invocation_id`、`depth` 和 `dispatch_id`；最后一项与模型事件 node ID 对应。组合 Agent 与子 Agent 共享根 run ID 和宿主显式配置的回调，但每次逻辑派发都有不同 ID，独立运行及子域相互隔离。低层 loop 每次执行也会获得独立根 ID，不取自 thread label 或快照。它们仅是执行关联坐标，不是已鉴权租户、业务操作身份或可跨进程恢复的幂等键。
+
+可信供应商适配器可在实际模型调用过程中读取 `current_model_dispatch()`，由宿主自己的存储记录每个物理 HTTP 尝试，显式报告真实观测：
+
+```python
+from qianzhi_harness import ModelReceipt, current_model_dispatch, report_model_receipt
+
+context = current_model_dispatch()
+# 在适配器实际处理物理尝试时，使用确实观测到的信息：
+if context is not None:
+    report_model_receipt(context, ModelReceipt(
+        attempt_id=host_attempt_id,
+        provider_receipt_id=observed_provider_receipt_id,  # 未观测到就传 None
+        usage=observed_usage,  # 有界整数映射；未知就传 None
+    ))
+```
+
+每个实际、已知的物理尝试由宿主生成独立 attempt ID，不能用一次逻辑调用数冒充物理次数。宿主 ID **不是**供应商回执。SDK 不观察隐藏的传输重试次数、不从 `AIMessage`、工具输出或模型生成正文推断可信回执，也不将未知 token/费用默认为零。原生模型 usage 元数据不会自动升级成可信回执。适配器仅报告无敏感内容的不透明 ID 和确实观测到、与宿主约定单位的供应商数量，由宿主验证。必须传入当前实际 scope 的原始 context 对象，复制、跨域或已结束的 context 会被拒绝。同一 attempt 完全相同的报告幂等，冲突或过量报告停止结果释放。每次逻辑派发至多128条报告、每条至多32个非负整数字段。SDK 事件观察器/正文流回调、协作取消回调、工具／schema 序列化和执行回调均不能使用适配器动态回执作用域。只有受信供应商适配器的真实物理尝试观测可以显式报告；这是 Python 执行作用域边界，不是操作系统级隔离或针对恶意进程内代码的沙箱。
+
+准入开始后，每次逻辑派发最多尝试投递一次终态回调，包含不可变 context、适配器显式回执报告（缺失为 `None`）与状态：
+
+- `not_dispatched`：宿主拒绝／准入失败，或实际进入适配器前取消。
+- `returned`：适配器已返回，不代表已确认收费或通过业务验收。
+- `failed_unknown` / `cancelled_unknown`：已进入适配器，供应商处理或费用可能未知。
+
+此接口只守实际模型派发，不是整次运行准入，也不证明业务完成。可信低层中间件可以短路并返回合成最终文本、完全不派发供应商，此时不会调用模型派发回调。严格工具批次模式仍拒绝没有原始模型绑定的合成工具调用。整次运行的业务准入应由宿主独立负责。配置准入回调时只有严格的 `True` 放行；配置终态回调时必须返回 `None`。与可隔离失败的遥测观察器不同，准入/终态异常和取消应停止运行。适配器执行后的终态回调失败不会重发模型或继续执行模型提出的工具。重复取消、进程退出仍可能中断终态回调投递，因此不是持久账本或 exactly-once 合同。关键业务应由宿主在实际派发前持久记录准入、回查不确定结果，并确保手工续跑或外部重试不会绕开未解决的准入记录。不向这些回调传递原始提示词、工具载荷或异常文本。模型 factory / bind_tools 不应执行供应商 I/O；宿主自定义 middleware/adapter 若在该边界之外派发或重试，仍由宿主负责。
 
 ## 目录结构
 

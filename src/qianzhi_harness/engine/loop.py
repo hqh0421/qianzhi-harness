@@ -29,6 +29,11 @@ from collections.abc import AsyncIterator, Sequence
 from copy import deepcopy
 from inspect import isawaitable
 from typing import Any
+from uuid import uuid4
+
+from qianzhi_harness.dispatch import (
+    ModelDispatchHooks, _Invocation, _bind_invocation, _invoke_model, _validate_dispatch_hooks,
+)
 
 from qianzhi_harness.engine.approvals import ApprovalDecision, ApprovalError, ApprovalRecoveryRequired
 from qianzhi_harness.engine.hooks import HarnessHook, apply_hooks
@@ -157,11 +162,10 @@ class AgentLoop:
         payload.extend(request.messages)
         check_stream_abort()
         model = self.model.bind_tools(list(request.tools)) if request.tools or self.strict_tool_batches else self.model
-        node_id = new_node_id()
+        node_id = new_node_id() or uuid4().hex
         token = set_model_node(node_id)
-        try:
-            await emit_event(EventType.MODEL_START, node_id=node_id)
-            check_stream_abort()
+
+        async def invoke():
             stream_requested = current_stream_sink() is not None or current_reasoning_sink() is not None
             result = None
             if stream_requested and getattr(model, "stream_enabled", True):
@@ -177,6 +181,12 @@ class AgentLoop:
                     # Only the declared synchronous None opt-out may fall back.
             if result is None:
                 result = await model.ainvoke(payload)
+            return result
+
+        try:
+            await emit_event(EventType.MODEL_START, node_id=node_id)
+            check_stream_abort()
+            result = await _invoke_model(node_id, invoke, check_stream_abort)
         except asyncio.CancelledError:
             await emit_event(EventType.MODEL_CANCELLED, node_id=node_id)
             raise
@@ -404,32 +414,45 @@ class AgentLoop:
         *,
         abort_signal: Any = None,
         event_sink: EventSink | None = None,
+        dispatch_hooks: ModelDispatchHooks | None = None,
     ) -> dict[str, Any]:
-        """Run the loop with an optional run-local, metadata-only event observer."""
-        emitter, token, node_token = start_observing(event_sink)
-        abort_token = set_stream_abort_check(abort_signal.check if abort_signal is not None else None)
-        try:
-            await emit_event(EventType.RUN_START)
-            check_stream_abort()
-            result = await self._ainvoke_impl(value, config, abort_signal=abort_signal)
-            check_stream_abort()
-        except asyncio.CancelledError:
-            await emit_event(EventType.RUN_CANCELLED)
-            raise
-        except Exception:
-            await emit_event(EventType.RUN_ERROR)
-            raise
-        else:
-            # A terminal event is the completed invocation's outcome. A
-            # cancellation during delivery must not emit a second terminal.
-            await emit_event(EventType.RUN_SUSPENDED if result.get("__interrupt__") else EventType.RUN_END)
-            return result
-        finally:
-            reset_stream_abort_check(abort_token)
-            stop_observing(emitter, token, node_token)
+        """Run the loop with optional run-local observer and required host dispatch hooks."""
+        _validate_dispatch_hooks(dispatch_hooks)
+        return await self._ainvoke_with_dispatch(
+            value, config, abort_signal=abort_signal, event_sink=event_sink,
+            invocation=_Invocation.root(dispatch_hooks),
+        )
+
+    async def _ainvoke_with_dispatch(
+        self, value, config, *, abort_signal: Any, event_sink: EventSink | None,
+        invocation: _Invocation,
+    ) -> dict[str, Any]:
+        with _bind_invocation(invocation):
+            emitter, token, node_token = start_observing(event_sink, run_id=invocation.invocation_id)
+            abort_token = set_stream_abort_check(abort_signal.check if abort_signal is not None else None)
+            try:
+                await emit_event(EventType.RUN_START)
+                check_stream_abort()
+                result = await self._ainvoke_impl(value, config, abort_signal=abort_signal)
+                check_stream_abort()
+            except asyncio.CancelledError:
+                await emit_event(EventType.RUN_CANCELLED)
+                raise
+            except Exception:
+                await emit_event(EventType.RUN_ERROR)
+                raise
+            else:
+                # A terminal event is the completed invocation's outcome. A
+                # cancellation during delivery must not emit a second terminal.
+                await emit_event(EventType.RUN_SUSPENDED if result.get("__interrupt__") else EventType.RUN_END)
+                return result
+            finally:
+                reset_stream_abort_check(abort_token)
+                stop_observing(emitter, token, node_token)
 
     async def astream_events(self, value, config, *, abort_signal: Any = None,
-                             buffer_size: int = 128) -> AsyncIterator[RunEvent]:
+                             buffer_size: int = 128, dispatch_hooks: ModelDispatchHooks | None = None,
+                             ) -> AsyncIterator[RunEvent]:
         """Execute and yield metadata events with bounded backpressure.
 
         Exhaust the iterator to propagate run exceptions; close it explicitly
@@ -447,7 +470,8 @@ class AgentLoop:
 
         async def run() -> None:
             try:
-                await self.ainvoke(value, config, abort_signal=abort_signal, event_sink=observe)
+                await self.ainvoke(value, config, abort_signal=abort_signal, event_sink=observe,
+                                   dispatch_hooks=dispatch_hooks)
             finally:
                 if not closing:
                     await queue.put(None)

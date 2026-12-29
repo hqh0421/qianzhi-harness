@@ -18,6 +18,7 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
+from qianzhi_harness.dispatch import _mask_dispatch
 from qianzhi_harness.engine.messages import ToolMessage
 from qianzhi_harness.engine.middleware import ToolScope
 from qianzhi_harness.engine.streaming import check_stream_abort
@@ -163,6 +164,7 @@ class HostTool:
     auto_validate: bool = True
     argument_validator: ArgumentValidator | None = None
 
+    @_mask_dispatch()
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("HostTool requires a non-empty name")
@@ -191,6 +193,7 @@ class HostTool:
                 raise ValueError(f"{_RESERVED!r} is reserved for JSON parse errors")
 
     @property
+    @_mask_dispatch()
     def tool_call_schema(self) -> dict[str, Any]:
         """Provider metadata; return a fresh copy for each call."""
         if self.model_schema_override is not None:
@@ -210,6 +213,7 @@ class HostTool:
     def _error(self, scope: ToolScope, content: str) -> ToolMessage:
         return ToolMessage(content=content, tool_call_id=scope.tool_call_id, name=self.name, status="error")
 
+    @_mask_dispatch()
     def _prepare_arguments(self, arguments: dict[str, Any], *, scope: ToolScope) -> dict[str, Any] | ToolMessage:
         """Validate and normalize once, without dispatching the handler."""
         if self.coroutine is None:
@@ -266,8 +270,9 @@ class HostTool:
         async def dispatch():
             # Preflight/validation or a scheduled timeout task can introduce
             # a gap after the loop's dispatch admission check.
-            check_stream_abort()
-            return await self.coroutine(call_args, scope)
+            with _mask_dispatch():
+                check_stream_abort()
+                return await self.coroutine(call_args, scope)
 
         if self.timeout_s is not None:
             try:

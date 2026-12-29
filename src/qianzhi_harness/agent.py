@@ -27,6 +27,7 @@ from qianzhi_harness.engine.streaming import (
     set_stream_sink, reset_stream_sink, set_reasoning_sink, reset_reasoning_sink,
     set_stream_abort_check, reset_stream_abort_check,
 )
+from qianzhi_harness.dispatch import ModelDispatchHooks, _Invocation, _mask_dispatch, _validate_dispatch_hooks
 from qianzhi_harness.events import EventSink, EventType, RunEvent, _Emitter, start_observing, stop_observing
 from qianzhi_harness.runtime import create_harness_loop
 
@@ -190,16 +191,18 @@ class Agent:
 
     def new_run(
         self, *, limits: AgentLimits | None = None, event_sink: EventSink | None = None,
-        abort_signal: AbortSignal | None = None,
+        abort_signal: AbortSignal | None = None, dispatch_hooks: ModelDispatchHooks | None = None,
     ) -> AgentRun:
         _validate_controls(event_sink, abort_signal)
-        return AgentRun(self, limits or AgentLimits(), event_sink, abort_signal)
+        _validate_dispatch_hooks(dispatch_hooks)
+        return AgentRun(self, limits or AgentLimits(), event_sink, abort_signal, dispatch_hooks)
 
     async def run(
         self, prompt: str, *, limits: AgentLimits | None = None, event_sink: EventSink | None = None,
-        abort_signal: AbortSignal | None = None,
+        abort_signal: AbortSignal | None = None, dispatch_hooks: ModelDispatchHooks | None = None,
     ) -> AgentResult:
-        return await self.new_run(limits=limits, event_sink=event_sink, abort_signal=abort_signal).run(prompt)
+        return await self.new_run(limits=limits, event_sink=event_sink, abort_signal=abort_signal,
+                                  dispatch_hooks=dispatch_hooks).run(prompt)
 
 
 @dataclass
@@ -217,11 +220,13 @@ class AgentRun:
     limits: AgentLimits = field(default_factory=AgentLimits)
     event_sink: EventSink | None = field(default=None, repr=False)
     abort_signal: AbortSignal | None = field(default=None, repr=False)
+    dispatch_hooks: ModelDispatchHooks | None = field(default=None, repr=False)
     _used: bool = field(default=False, init=False, repr=False)
     _id: str = field(default_factory=lambda: uuid4().hex, init=False, repr=False)
 
     async def run(
         self, prompt: str, *, event_sink: EventSink | None = None, abort_signal: AbortSignal | None = None,
+        dispatch_hooks: ModelDispatchHooks | None = None,
     ) -> AgentResult:
         if self._used:
             raise AgentBoundaryError("AgentRun is single-use")
@@ -232,6 +237,10 @@ class AgentRun:
             raise ValueError("AgentRun event_sink already configured")
         if abort_signal is not None and self.abort_signal is not None and abort_signal is not self.abort_signal:
             raise ValueError("AgentRun abort_signal already configured")
+        if dispatch_hooks is not None and self.dispatch_hooks is not None and dispatch_hooks is not self.dispatch_hooks:
+            raise ValueError("AgentRun dispatch_hooks already configured")
+        selected_hooks = self.dispatch_hooks if dispatch_hooks is None else dispatch_hooks
+        _validate_dispatch_hooks(selected_hooks)
         selected_sink = self.event_sink if event_sink is None else event_sink
         selected_abort = self.abort_signal if abort_signal is None else abort_signal
         _validate_controls(selected_sink, selected_abort)
@@ -245,7 +254,8 @@ class AgentRun:
         observer = _Emitter(selected_sink, run_id=self._id) if selected_sink is not None else None
         try:
             text = await _execute(self.agent, prompt, budget, 0, None, self._id,
-                                  parent_id=None, observer=observer, abort_signal=selected_abort)
+                                  parent_id=None, observer=observer, abort_signal=selected_abort,
+                                  root_id=self._id, dispatch_hooks=selected_hooks)
             return AgentResult(self._id, text, budget.model_calls, budget.tool_calls)
         finally:
             if observer is not None:
@@ -300,6 +310,7 @@ class _BoundModel(ChatModelBase):
 async def _execute(
     agent: Agent, prompt: str, budget: _Budget, depth: int, ceiling: frozenset[int] | None, run_id: str,
     *, parent_id: str | None, observer: _Emitter | None, abort_signal: AbortSignal | None,
+    root_id: str, dispatch_hooks: ModelDispatchHooks | None,
 ) -> str:
     # Child setup is isolated even before its core loop installs an emitter.
     # Never inherit an unrelated observer or stream abort callback from a
@@ -318,33 +329,36 @@ async def _execute(
         if not event.type.value.startswith("run."):
             await emit(event.type, node_id=event.node_id, count=event.character_count)
 
-    try:
-        await emit(EventType.RUN_START)
-        _check_abort(abort_signal)
-        result = await _execute_inner(agent, prompt, budget, depth, ceiling, run_id,
-                                      observer=observer, event_sink=forward if observer is not None else None,
-                                      abort_signal=abort_signal)
-        _check_abort(abort_signal)
-    except asyncio.CancelledError:
-        await emit(EventType.RUN_CANCELLED)
-        raise
-    except Exception:
-        await emit(EventType.RUN_ERROR)
-        raise
-    else:
-        # The completed invocation has a single terminal outcome. If the
-        # observing task is cancelled while delivering RUN_END, do not
-        # synthesize a contradictory second terminal event.
-        await emit(EventType.RUN_END)
-        return result
-    finally:
-        reset_stream_abort_check(abort_token)
-        stop_observing(ambient, token, node_token)
+    with _mask_dispatch():
+        try:
+            await emit(EventType.RUN_START)
+            _check_abort(abort_signal)
+            result = await _execute_inner(agent, prompt, budget, depth, ceiling, run_id,
+                                          observer=observer, event_sink=forward if observer is not None else None,
+                                          abort_signal=abort_signal, root_id=root_id, parent_id=parent_id,
+                                          dispatch_hooks=dispatch_hooks)
+            _check_abort(abort_signal)
+        except asyncio.CancelledError:
+            await emit(EventType.RUN_CANCELLED)
+            raise
+        except Exception:
+            await emit(EventType.RUN_ERROR)
+            raise
+        else:
+            # The completed invocation has a single terminal outcome. If the
+            # observing task is cancelled while delivering RUN_END, do not
+            # synthesize a contradictory second terminal event.
+            await emit(EventType.RUN_END)
+            return result
+        finally:
+            reset_stream_abort_check(abort_token)
+            stop_observing(ambient, token, node_token)
 
 
 async def _execute_inner(
     agent: Agent, prompt: str, budget: _Budget, depth: int, ceiling: frozenset[int] | None, run_id: str,
     *, observer: _Emitter | None, event_sink: EventSink | None, abort_signal: AbortSignal | None,
+    root_id: str, parent_id: str | None, dispatch_hooks: ModelDispatchHooks | None,
 ) -> str:
     if depth > budget.limits.max_depth:
         raise AgentBoundaryError("Delegation depth exceeded")
@@ -402,7 +416,8 @@ async def _execute_inner(
             token = set_execution_context(decisions={}, call_id="", step=0)
             try:
                 text = await _execute(d.agent, task, budget, depth + 1, _tool_ids(d.allowed_tools), uuid4().hex,
-                                      parent_id=run_id, observer=observer, abort_signal=abort_signal)
+                                      parent_id=run_id, observer=observer, abort_signal=abort_signal,
+                                      root_id=root_id, dispatch_hooks=dispatch_hooks)
             finally:
                 reset_execution_context(token)
             return ToolMessage(content=text, name=d.tool_name, tool_call_id=scope.tool_call_id)
@@ -425,9 +440,10 @@ async def _execute_inner(
         checkpointer=InMemoryAgentStore(), max_steps=budget.limits.max_model_calls,
         profile="autonomous", soft_tool_errors=False,
     )
-    state = await loop.ainvoke(
+    state = await loop._ainvoke_with_dispatch(
         {"messages": [HumanMessage(content=prompt)]}, {"configurable": {"thread_id": run_id}},
         abort_signal=abort_signal, event_sink=event_sink,
+        invocation=_Invocation(root_id, run_id, parent_id, depth, dispatch_hooks),
     )
     if state.get("__interrupt__") or state.get("qianzhi_stopped_reason"):
         raise AgentBoundaryError("Composed run stopped before completion")
