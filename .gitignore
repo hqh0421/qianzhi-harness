@@ -31,3 +31,6 @@ htmlcov/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local-only exploratory verification (never commit)
+.local-qa/

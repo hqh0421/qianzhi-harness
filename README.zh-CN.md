@@ -4,22 +4,22 @@
 
 > **轻量、可嵌入的 Python Agent 运行时与 Harness SDK。**
 
-`v0.3.0.dev0` · 开发候选 · Python 3.12+ · [Apache-2.0](LICENSE)
+`v0.3.0.dev0` · 开发候选 · Python 3.11+ · [Apache-2.0](LICENSE)
 
-`qianzhi-harness` 抽离自千智（[Qianzhi](https://github.com/hqh0421/qianzhi)）AgentOS 平台的执行内核，专注于**轻量、有序执行与进程内集成**：无需部署 PostgreSQL、Redis 或重型服务编排，核心仅依赖 `pydantic`、`httpx` 与 `aiosqlite`，即可直连 Ollama、OpenAI 兼容端点或自定义模型适配器，构建具备明确执行与恢复原语的 Agent 应用。
+`qianzhi-harness` 抽离自千智（[Qianzhi](https://github.com/hqh0421/qianzhi)）AgentOS 平台的执行内核，专注于**轻量、有序执行与进程内集成**：无需部署 PostgreSQL、Redis 或重型服务编排，核心依赖 `pydantic`、`httpx` 与 `aiosqlite`（Python 3.11 另需 `typing-extensions` 类型兼容包），即可直连 Ollama、OpenAI 兼容端点或自定义模型适配器，构建具备明确执行与恢复原语的 Agent 应用。
 
 ---
 
 ## 为什么选择千智 Harness？
 
-- **掌握自己的运行时。** 直接嵌入现有 Python 应用，基础包仅三个核心直接依赖，无需部署独立编排服务。
+- **掌握自己的运行时。** 直接嵌入现有 Python 应用，基础包仅三个核心直接依赖（3.11 另需类型兼容包），无需部署独立编排服务。
 - **控制执行，而不仅是提示词。** 明确工具范围和步数预算，通过中间件、审批检查点和未知结果不盲重放的图恢复，让业务边界由宿主掌控。
 - **生态自主选择。** 可选官方 MCP 与 A2A 适配、OpenAI 兼容模型和扩展接口，开发者可接入自己的工具与模型，无需绑定托管平台。
 - **内核可检查、可维护。** 统一可嵌入执行内核、Apache-2.0 开源授权、独立可运行示例与无正文运行事件，便于开发者理解和二次集成。
 
 ## 核心特性
 
-- **极简轻薄**：线性执行主循环 + 最小依赖（`pydantic`、`httpx`、`aiosqlite`），容易读懂、裁剪与嵌入任意 Python 项目。
+- **极简轻薄**：线性执行主循环 + 最小依赖（`pydantic`、`httpx`、`aiosqlite`，3.11 另需类型兼容包），容易读懂、裁剪与嵌入任意 Python 项目。
 - **五层确定性 Harness 管道**：按固定顺序 `repair → structure → context → summarization → memory` 装配钩子与中间件；memory 是扩展层，默认上下文钩子可接收宿主传入的记忆和技能配置。内置悬空 `tool_calls` 自动修补、长输出头尾确定性截断、CJK 感知 token 估算与边界安全压缩。
 - **弱模型友好与三档策略（`profiles.py`）**：提供 `guarded` / `balanced` / `autonomous` 三档模型能力配置；guarded 默认限制模型可见工具为 5 个，并提供更多结构化输出修复次数；balanced 保留工具参数软报错，不设该可见工具上限。
 - **嵌入式 SQLite 检查点与时间旅行**：内置 `SqliteAgentStore`（异步 WAL 模式），支持状态快照、人工审批挂起（HITL）与回放恢复。
@@ -59,7 +59,7 @@ Harness 是执行与恢复 SDK，不是企业服务端、租户隔离或工具�
 
 ## 安装
 
-需要 **Python 3.12+**。
+需要 **Python 3.11+**。
 
 ```powershell
 # 从 GitHub 安装

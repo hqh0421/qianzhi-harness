@@ -11,11 +11,18 @@ from __future__ import annotations
 import inspect
 import json
 import re
+import sys
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Generic, Literal, TypeVar, TypedDict
+from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ValidationError
+
+# Pydantic requires the runtime-compatible TypedDict backport on Python 3.11.
+if sys.version_info < (3, 12):
+    from typing_extensions import TypedDict
+else:
+    from typing import TypedDict
 
 from qianzhi_harness.engine import (
     AIMessage,

@@ -4,22 +4,22 @@
 
 > **An embeddable Python agent runtime and harness SDK.**
 
-`v0.3.0.dev0` · Development candidate · Python 3.12+ · [Apache-2.0](LICENSE)
+`v0.3.0.dev0` · Development candidate · Python 3.11+ · [Apache-2.0](LICENSE)
 
-qianzhi-harness extracts the execution core from the [Qianzhi](https://github.com/hqh0421/qianzhi) AgentOS platform. Designed for lightweight, ordered, in-process execution. Its core depends only on pydantic, httpx and aiosqlite. Build agents with explicit orchestration and recovery primitives against Ollama, OpenAI-compatible endpoints or a custom model adapter without deploying PostgreSQL, Redis or a heavyweight orchestration service.
+qianzhi-harness extracts the execution core from the [Qianzhi](https://github.com/hqh0421/qianzhi) AgentOS platform. Designed for lightweight, ordered, in-process execution. Its core depends on pydantic, httpx and aiosqlite, plus the typing-extensions backport on Python 3.11. Build agents with explicit orchestration and recovery primitives against Ollama, OpenAI-compatible endpoints or a custom model adapter without deploying PostgreSQL, Redis or a heavyweight orchestration service.
 
 ---
 
 ## Why Qianzhi Harness?
 
-- **Own your runtime.** Embed the execution engine directly in an existing Python application; the base package has only three direct runtime dependencies and no mandatory orchestration service.
+- **Own your runtime.** Embed the execution engine directly in an existing Python application; the base package has three core direct runtime dependencies (plus the Python 3.11 typing backport) and no mandatory orchestration service.
 - **Control execution, not just prompts.** Explicit tool scopes, step budgets, middleware, approval checkpoints and fail-closed graph recovery keep business boundaries in the host's hands.
 - **Choose your integrations.** Optional official MCP and A2A adapters, an OpenAI-compatible model adapter and extension interfaces let developers connect their own tools and models without committing to a hosted platform.
 - **Keep it inspectable.** A single embeddable execution core, open Apache-2.0 licensing, runnable local examples, and content-free execution events make the foundation approachable to maintainers.
 
 ## Core features
 
-- **Minimal footprint:** a linear execution loop and minimal dependencies (pydantic, httpx, aiosqlite), easy to understand, adapt and embed in Python applications.
+- **Minimal footprint:** a linear execution loop and minimal dependencies (pydantic, httpx, aiosqlite, typing backport on 3.11), easy to understand, adapt and embed in Python applications.
 - **Ordered harness stack:** hooks and middleware are assembled in five registered layers: repair → structure → context → summarization → memory. The memory layer is an extension point; the default context hook accepts host-supplied memory and skills. Built-in support includes dangling tool-call repair, deterministic head/tail truncation of long outputs, CJK-aware token estimation and boundary-safe compression.
 - **Models with varying capabilities and three profiles (profiles.py):** guarded / balanced / autonomous. The guarded profile limits visible tools to five by default and allows more structured-output repair attempts; balanced retains soft tool errors without that cap.
 - **Embedded SQLite checkpoints and time travel:** SqliteAgentStore (asynchronous WAL mode) supports snapshots, suspension for human approval (HITL), replay and restoration.
@@ -59,7 +59,7 @@ The SDK supplies execution and recovery primitives, not an enterprise service, t
 
 ## Installation
 
-Requires **Python 3.12+**.
+Requires **Python 3.11+**.
 
 ```powershell
 # Install from GitHub

@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import threading
 from pathlib import Path
-from typing import TypedDict
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field
+
+if sys.version_info < (3, 12):
+    from typing_extensions import TypedDict
+else:
+    from typing import TypedDict
 
 from qianzhi_harness import (
     AIMessage,

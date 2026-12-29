@@ -85,7 +85,7 @@
 <rect x="1190" y="465" width="220" height="109" rx="13" fill="#fff" stroke="#dbe3ea" stroke-width="1.4"/>
 <rect x="1204" y="481" width="5" height="77" rx="2" fill="#ca8a04" stroke="#ca8a04" stroke-width="1.4"/>
 <text x="1218" y="497" font-size="19" font-weight="700" fill="#ca8a04" text-anchor="start">Python</text>
-<text x="1218" y="522" font-size="13" font-weight="400" fill="#526071" text-anchor="start">3.12 / 3.13</text>
+<text x="1218" y="522" font-size="13" font-weight="400" fill="#526071" text-anchor="start">3.11–3.13</text>
 <text x="1218" y="541" font-size="13" font-weight="400" fill="#526071" text-anchor="start">Async runtime</text>
 <path d="M1166 279 L1190 279" stroke="#94a3b8" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
 <path d="M1166 400 L1190 400" stroke="#94a3b8" stroke-width="1.8" fill="none" marker-end="url(#arrow)"/>
@@ -94,7 +94,7 @@
 <rect x="30" y="674" width="334" height="102" rx="13" fill="#fff" stroke="#dbe3ea" stroke-width="1.4"/>
 <rect x="44" y="690" width="5" height="70" rx="2" fill="#0e7490" stroke="#0e7490" stroke-width="1.4"/>
 <text x="58" y="706" font-size="19" font-weight="700" fill="#0e7490" text-anchor="start">Lightweight by design</text>
-<text x="58" y="731" font-size="13" font-weight="400" fill="#526071" text-anchor="start">3 direct runtime dependencies</text>
+<text x="58" y="731" font-size="13" font-weight="400" fill="#526071" text-anchor="start">3 core dependencies + 3.11 typing backport</text>
 <text x="58" y="750" font-size="13" font-weight="400" fill="#526071" text-anchor="start">No mandatory external service</text>
 <rect x="378" y="674" width="334" height="102" rx="13" fill="#fff" stroke="#dbe3ea" stroke-width="1.4"/>
 <rect x="392" y="690" width="5" height="70" rx="2" fill="#245b9e" stroke="#245b9e" stroke-width="1.4"/>
