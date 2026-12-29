@@ -333,6 +333,7 @@ class OpenAICompatibleChatModel(ChatModelBase):
         client = self._client or httpx.AsyncClient(timeout=self.timeout, trust_env=self.trust_env)
         try:
             for attempt in range(self.max_retries + 1):
+                check_stream_abort()
                 try:
                     resp = await client.post(url, json=body, headers=headers)
                 except (httpx.TimeoutException, httpx.ConnectError):
@@ -510,6 +511,7 @@ def create_harness_loop(
     skills: dict[str, str] | None = None,
     profile: ConstraintProfile = "balanced",
     soft_tool_errors: bool | None = None,
+    strict_tool_batches: bool = False,
     extra_hooks: Sequence[HarnessHook] = (),
     extra_middleware: Sequence[Middleware] = (),
 ) -> AgentLoop:
@@ -534,4 +536,5 @@ def create_harness_loop(
         hooks=stack.hooks,
         checkpointer=checkpointer,
         soft_tool_errors=p.soft_tool_errors if soft_tool_errors is None else soft_tool_errors,
+        strict_tool_batches=strict_tool_batches,
     )

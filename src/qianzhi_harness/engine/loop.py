@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Sequence
+from copy import deepcopy
 from inspect import isawaitable
 from typing import Any
 
@@ -44,7 +45,11 @@ from qianzhi_harness.engine.middleware import (
     collect_tools,
 )
 from qianzhi_harness.engine.snapshot_failures import save_snapshot_resilient
+from qianzhi_harness.engine.strict_batch import (
+    BINDING_KEY, PreparedToolCall, capture_binding, inspect_batch, prepare_batch,
+)
 from qianzhi_harness.engine.streaming import (
+    check_stream_abort,
     current_reasoning_sink,
     current_stream_sink,
     reset_stream_abort_check,
@@ -94,6 +99,7 @@ class AgentLoop:
         checkpointer: Any,
         execution_mode: str | None = None,
         soft_tool_errors: bool = False,
+        strict_tool_batches: bool = False,
     ) -> None:
         if checkpointer is None:
             raise ValueError("AgentLoop requires a checkpointer (own snapshot store)")
@@ -114,6 +120,9 @@ class AgentLoop:
         # execution_mode；恢复消息的 prompt 路由可能与挂起时不同）。
         self.execution_mode = execution_mode
         self.soft_tool_errors = soft_tool_errors
+        if type(strict_tool_batches) is not bool:
+            raise TypeError("strict_tool_batches must be a boolean")
+        self.strict_tool_batches = strict_tool_batches
         self._handler = build_model_chain(self.middleware, self._call_provider)
 
     # -------------------------------------------------------------- 模型一步
@@ -146,11 +155,13 @@ class AgentLoop:
         if request.system_message is not None:
             payload.append(request.system_message)
         payload.extend(request.messages)
-        model = self.model.bind_tools(list(request.tools)) if request.tools else self.model
+        check_stream_abort()
+        model = self.model.bind_tools(list(request.tools)) if request.tools or self.strict_tool_batches else self.model
         node_id = new_node_id()
         token = set_model_node(node_id)
         try:
             await emit_event(EventType.MODEL_START, node_id=node_id)
+            check_stream_abort()
             stream_requested = current_stream_sink() is not None or current_reasoning_sink() is not None
             result = None
             if stream_requested and getattr(model, "stream_enabled", True):
@@ -166,20 +177,52 @@ class AgentLoop:
                     # Only the declared synchronous None opt-out may fall back.
             if result is None:
                 result = await model.ainvoke(payload)
-            await emit_event(EventType.MODEL_END, node_id=node_id)
-            return result
         except asyncio.CancelledError:
             await emit_event(EventType.MODEL_CANCELLED, node_id=node_id)
             raise
         except Exception:
             await emit_event(EventType.MODEL_ERROR, node_id=node_id)
             raise
+        else:
+            # The provider already returned. Cancellation during delivery of
+            # MODEL_END cancels the enclosing run, not the completed node.
+            await emit_event(EventType.MODEL_END, node_id=node_id)
+            return result
         finally:
             reset_model_node(token)
 
     async def _agent_step(self, state: dict[str, Any]) -> dict[str, Any]:
         request = apply_hooks(self._request_for(state), self.hooks)
-        result = await self._handler(request)
+        binding = None
+        if self.strict_tool_batches:
+            # Run-local closure; concurrent threads using this loop cannot share
+            # or accidentally reuse another model turn's allowed-tool binding.
+            invoked = False
+
+            async def capture(final_request: LoopRequest) -> Any:
+                nonlocal invoked, binding
+                if invoked:
+                    raise ValueError("Strict tool batch permits one provider invocation per model step")
+                invoked = True
+                exposed = tuple(final_request.tools)
+                if (len({id(tool) for tool in exposed}) != len(exposed)
+                        or any(self.tools_by_name.get(tool.name) is not tool for tool in exposed)):
+                    raise ValueError("Strict tool scope must use registered tool objects")
+                response = await self._call_provider(final_request)
+                calls = getattr(response, "tool_calls", None)
+                if calls:
+                    try:
+                        binding = capture_binding(exposed, calls)
+                    except ValueError:
+                        # Save the model outcome before refusing dispatch: a
+                        # malformed paid response must not erase its checkpoint.
+                        binding = None
+                return response
+
+            handler = build_model_chain(self.middleware, capture, restrict_tools=True)
+            result = await handler(request)
+        else:
+            result = await self._handler(request)
         if not isinstance(result, ModelOutcome):
             result = ModelOutcome(message=result)
 
@@ -188,7 +231,14 @@ class AgentLoop:
         after = await collect_after_model(self.middleware, intermediate)
         if after:
             update = _merge_updates(update, after)
-        return self._merge_state(state, update)
+        merged = self._merge_state(state, update)
+        if self.strict_tool_batches:
+            # Only the actual terminal provider response can authorize a tool
+            # batch; middleware cannot add calls or restore a stale marker.
+            merged.pop(BINDING_KEY, None)
+            if self._route(merged) == "tools":
+                merged[BINDING_KEY] = binding
+        return merged
 
     @staticmethod
     def _route(state: dict[str, Any]) -> str | None:
@@ -204,15 +254,31 @@ class AgentLoop:
     async def _tools_step(self, state: dict[str, Any], decisions: dict[str, ApprovalDecision] | None) -> dict[str, Any]:
         messages = state.get("messages") or ()
         last = messages[-1] if messages else None
-        calls = list(getattr(last, "tool_calls", None) or ())
+        raw_calls = getattr(last, "tool_calls", None)
+        calls = list(raw_calls or ())
         if not calls:
+            if self.strict_tool_batches or BINDING_KEY in state:
+                raise ValueError("Strict tool batch requires its original non-empty tool calls")
             return state
+        prepared = None
+        binding = None
+        if self.strict_tool_batches:
+            binding = deepcopy(state.get(BINDING_KEY))
+            prepared = prepare_batch(raw_calls, binding, self.tools_by_name, state)
+            # Dispatch only captured tool instances and correlation coordinates.
+            # A sibling handler can see state but cannot redirect this batch by
+            # mutating another call or the registry between task starts.
+            calls = [{"id": item.call_id, "name": item.tool.name, "args": {}} for item in prepared]
+        elif BINDING_KEY in state:
+            raise ValueError("Strict tool batch cannot resume in legacy mode")
         ids = [call.get("id") for call in calls]
         if any(type(key) is not str or not key for key in ids) or len(set(ids)) != len(ids):
             raise ApprovalError("Tool step requires unique non-empty tool call IDs")
         step = int(state.get("qianzhi_model_calls") or 0)
         results = await asyncio.gather(
-            *(self._invoke_tool(call, state, decisions, step) for call in calls),
+            *(self._invoke_tool(call, state, decisions, step,
+                                prepared=None if prepared is None else prepared[index])
+              for index, call in enumerate(calls)),
             return_exceptions=True,
         )
         suspensions: list[SuspendApproval] = []
@@ -233,9 +299,15 @@ class AgentLoop:
             # 挂起语义与上游节点级重放一致：本步全部工具调用的结果丢弃，状态停在
             # ``agent`` 步快照（普通工具由宿主负责幂等；durable_tool 拒绝未知重放）；挂起 payload 逐个落库。
             out["__suspend_payloads__"] = [item.payload for item in suspensions]
-            return self._merge_state(state, out)
+            merged = self._merge_state(state, out)
+            if self.strict_tool_batches:
+                merged[BINDING_KEY] = binding
+            return merged
         out["messages"] = emitted
-        return self._merge_state(state, out)
+        merged = self._merge_state(state, out)
+        if self.strict_tool_batches:
+            merged.pop(BINDING_KEY, None)
+        return merged
 
     async def _invoke_tool(
         self,
@@ -243,15 +315,15 @@ class AgentLoop:
         state: dict[str, Any],
         decisions: dict[str, ApprovalDecision] | None,
         step: int,
+        prepared: PreparedToolCall | None = None,
     ) -> Any:
         node_id = new_node_id()
         try:
             await emit_event(EventType.TOOL_START, node_id=node_id)
-            outcome = await self._invoke_tool_inner(call, state, decisions, step)
+            check_stream_abort()
+            outcome = await self._invoke_tool_inner(call, state, decisions, step, prepared=prepared)
             messages = outcome.messages if isinstance(outcome, StateUpdate) else (outcome,)
             failed = any(isinstance(m, ToolMessage) and m.status == "error" for m in messages)
-            await emit_event(EventType.TOOL_ERROR if failed else EventType.TOOL_END, node_id=node_id)
-            return outcome
         except SuspendApproval as exc:
             if exc.payload.get("call_id") != call.get("id"):
                 raise ApprovalError("Approval payload does not match the current tool call") from None
@@ -263,6 +335,12 @@ class AgentLoop:
         except Exception:
             await emit_event(EventType.TOOL_ERROR, node_id=node_id)
             raise
+        else:
+            # A returned tool result can be successful or an explicit error.
+            # Either is final for this attempt; observer delivery cancellation
+            # must not overwrite it with a second terminal node event.
+            await emit_event(EventType.TOOL_ERROR if failed else EventType.TOOL_END, node_id=node_id)
+            return outcome
 
     async def _invoke_tool_inner(
         self,
@@ -270,6 +348,7 @@ class AgentLoop:
         state: dict[str, Any],
         decisions: dict[str, ApprovalDecision] | None,
         step: int,
+        prepared: PreparedToolCall | None = None,
     ) -> Any:
         name = str(call.get("name") or "")
         call_id = str(call.get("id") or "")
@@ -281,7 +360,7 @@ class AgentLoop:
                 name=name or "unknown",
                 status="error",
             ),))
-        tool = self.tools_by_name.get(name)
+        tool = prepared.tool if prepared is not None else self.tools_by_name.get(name)
         if tool is None:
             if self.soft_tool_errors:
                 return StateUpdate(
@@ -302,7 +381,12 @@ class AgentLoop:
             decisions=decisions or {}, call_id=call_id, step=step
         )
         try:
-            outcome = await tool.ainvoke(arguments, scope=ToolScope(tool_call_id=call_id, state=state))
+            check_stream_abort()
+            scope = ToolScope(tool_call_id=call_id, state=state)
+            if prepared is None:
+                outcome = await tool.ainvoke(arguments, scope=scope)
+            else:
+                outcome = await tool._invoke_prepared(prepared.arguments, scope=scope)
         finally:
             reset_execution_context(token)
         if isinstance(outcome, StateUpdate):
@@ -326,15 +410,20 @@ class AgentLoop:
         abort_token = set_stream_abort_check(abort_signal.check if abort_signal is not None else None)
         try:
             await emit_event(EventType.RUN_START)
+            check_stream_abort()
             result = await self._ainvoke_impl(value, config, abort_signal=abort_signal)
-            await emit_event(EventType.RUN_SUSPENDED if result.get("__interrupt__") else EventType.RUN_END)
-            return result
+            check_stream_abort()
         except asyncio.CancelledError:
             await emit_event(EventType.RUN_CANCELLED)
             raise
         except Exception:
             await emit_event(EventType.RUN_ERROR)
             raise
+        else:
+            # A terminal event is the completed invocation's outcome. A
+            # cancellation during delivery must not emit a second terminal.
+            await emit_event(EventType.RUN_SUSPENDED if result.get("__interrupt__") else EventType.RUN_END)
+            return result
         finally:
             reset_stream_abort_check(abort_token)
             stop_observing(emitter, token, node_token)
@@ -415,6 +504,12 @@ class AgentLoop:
             submitted = value["qianzhi_resume_decisions"]
             if stored is None or stored.next_step != "tools":
                 raise ApprovalError("Cannot resume without a current approval checkpoint")
+            if self.strict_tool_batches:
+                messages = stored.state.get("messages") or ()
+                calls = getattr(messages[-1], "tool_calls", None) if messages else None
+                inspect_batch(calls, stored.state.get(BINDING_KEY), self.tools_by_name)
+            elif BINDING_KEY in stored.state:
+                raise ValueError("Strict tool batch cannot resume in legacy mode")
             consume = getattr(store, "consume_approval_decisions", None)
             if not callable(consume):
                 raise ApprovalRecoveryRequired("Checkpointer does not implement atomic approval resume")
@@ -455,8 +550,7 @@ class AgentLoop:
         step = int((state or {}).get("qianzhi_step") or 0)
         model_steps = 0
         while True:
-            if abort_signal is not None:
-                abort_signal.check()
+            check_stream_abort()
             if model_steps > step_fuse:
                 raise RuntimeError(f"Agent loop exceeded the step fuse ({step_fuse} model steps)")
 
@@ -510,6 +604,7 @@ class AgentLoop:
 
     def _fresh_state(self, value: dict[str, Any]) -> dict[str, Any]:
         state = dict(value or {})
+        state.pop(BINDING_KEY, None)
         incoming = state.get("messages")
         if incoming is not None:
             # 入口消息是 schema dump 的 dict（role/content 形态）：收敛成消息对象。
@@ -568,6 +663,7 @@ def build_agent_loop(
     checkpointer,
     execution_mode: str | None = None,
     soft_tool_errors: bool = False,
+    strict_tool_batches: bool = False,
 ) -> AgentLoop:
     """装配一次可执行的 Agent 循环。
 
@@ -585,6 +681,7 @@ def build_agent_loop(
         checkpointer=checkpointer,
         execution_mode=execution_mode,
         soft_tool_errors=soft_tool_errors,
+        strict_tool_batches=strict_tool_batches,
     )
 
 

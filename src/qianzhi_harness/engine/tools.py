@@ -20,6 +20,7 @@ from pydantic import BaseModel, ValidationError
 
 from qianzhi_harness.engine.messages import ToolMessage
 from qianzhi_harness.engine.middleware import ToolScope
+from qianzhi_harness.engine.streaming import check_stream_abort
 
 __all__ = ["HostTool"]
 
@@ -209,7 +210,8 @@ class HostTool:
     def _error(self, scope: ToolScope, content: str) -> ToolMessage:
         return ToolMessage(content=content, tool_call_id=scope.tool_call_id, name=self.name, status="error")
 
-    async def ainvoke(self, arguments: dict[str, Any], *, scope: ToolScope) -> Any:
+    def _prepare_arguments(self, arguments: dict[str, Any], *, scope: ToolScope) -> dict[str, Any] | ToolMessage:
+        """Validate and normalize once, without dispatching the handler."""
         if self.coroutine is None:
             raise ValueError(f"Tool {self.name!r} has no implementation")
         try:
@@ -248,13 +250,31 @@ class HostTool:
             # continue to the side-effecting handler.
             return self._error(scope, f"Tool argument validation error for {self.name}: validator failed.")
 
-        coro = self.coroutine(call_args, scope)
+        return call_args
+
+    async def ainvoke(self, arguments: dict[str, Any], *, scope: ToolScope) -> Any:
+        prepared = self._prepare_arguments(arguments, scope=scope)
+        if isinstance(prepared, ToolMessage):
+            return prepared
+        return await self._invoke_prepared(prepared, scope=scope)
+
+    async def _invoke_prepared(self, call_args: dict[str, Any], *, scope: ToolScope) -> Any:
+        # Only used internally after the exact same validation path; the
+        # handler still owns dynamic authorization, approval and side effects.
+        if self.coroutine is None:
+            raise ValueError(f"Tool {self.name!r} has no implementation")
+        async def dispatch():
+            # Preflight/validation or a scheduled timeout task can introduce
+            # a gap after the loop's dispatch admission check.
+            check_stream_abort()
+            return await self.coroutine(call_args, scope)
+
         if self.timeout_s is not None:
             try:
-                return await asyncio.wait_for(coro, timeout=self.timeout_s)
+                return await asyncio.wait_for(dispatch(), timeout=self.timeout_s)
             except TimeoutError:
                 return self._error(
                     scope,
                     f"Tool {self.name} timed out after {self.timeout_s}s. Side-effect outcome may be unknown.",
                 )
-        return await coro
+        return await dispatch()

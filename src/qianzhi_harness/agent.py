@@ -8,11 +8,14 @@ provider retries, tokens, money or actions performed inside host tools.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from copy import deepcopy
+from inspect import isawaitable, iscoroutine, iscoroutinefunction
 from dataclasses import dataclass, field
 import json
 import re
+from typing import Protocol
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -20,10 +23,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from qianzhi_harness.engine import AIMessage, ChatModelBase, HostTool, HumanMessage, InMemoryAgentStore, ToolMessage, ToolScope, to_openai_tool
 from qianzhi_harness.engine.middleware import StateUpdate
 from qianzhi_harness.engine.suspend import SuspendApproval, reset_execution_context, set_execution_context
-from qianzhi_harness.engine.streaming import set_stream_sink, reset_stream_sink, set_reasoning_sink, reset_reasoning_sink
+from qianzhi_harness.engine.streaming import (
+    set_stream_sink, reset_stream_sink, set_reasoning_sink, reset_reasoning_sink,
+    set_stream_abort_check, reset_stream_abort_check,
+)
+from qianzhi_harness.events import EventSink, EventType, RunEvent, _Emitter, start_observing, stop_observing
 from qianzhi_harness.runtime import create_harness_loop
 
-__all__ = ["Agent", "AgentConfig", "AgentLimits", "AgentResult", "AgentRun", "AgentDelegation", "AgentBoundaryError"]
+__all__ = ["Agent", "AgentConfig", "AgentLimits", "AgentResult", "AgentRun", "AgentDelegation", "AgentBoundaryError", "AbortSignal"]
 
 _NAME = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{0,47}\Z")
 _MAX_TEXT = 64 * 1024
@@ -31,6 +38,41 @@ _MAX_TEXT = 64 * 1024
 
 class AgentBoundaryError(RuntimeError):
     """The composed run stopped without treating a boundary failure as success."""
+
+
+class AbortSignal(Protocol):
+    """Host-owned synchronous cooperative signal; check raises CancelledError."""
+
+    def check(self) -> None: ...
+
+
+def _check_abort(signal: AbortSignal | None) -> None:
+    if signal is not None:
+        signal.check()
+    task = asyncio.current_task()
+    if task is not None and task.cancelling():
+        raise asyncio.CancelledError()
+
+
+def _validate_controls(event_sink: EventSink | None, abort_signal: AbortSignal | None) -> None:
+    if event_sink is not None and not callable(event_sink):
+        raise TypeError("event_sink must be callable")
+    if abort_signal is not None:
+        check = getattr(abort_signal, "check", None)
+        if not callable(check) or iscoroutinefunction(check):
+            raise TypeError("abort_signal requires synchronous check()")
+
+
+@dataclass(frozen=True)
+class _CheckedAbort:
+    signal: AbortSignal
+
+    def check(self) -> None:
+        result = self.signal.check()
+        if isawaitable(result):
+            if iscoroutine(result):
+                result.close()
+            raise TypeError("abort_signal.check() must be synchronous")
 
 
 class _TaskInput(BaseModel):
@@ -146,11 +188,18 @@ class Agent:
         if not isinstance(self.config, AgentConfig):
             raise TypeError("Expected AgentConfig")
 
-    def new_run(self, *, limits: AgentLimits | None = None) -> AgentRun:
-        return AgentRun(self, limits or AgentLimits())
+    def new_run(
+        self, *, limits: AgentLimits | None = None, event_sink: EventSink | None = None,
+        abort_signal: AbortSignal | None = None,
+    ) -> AgentRun:
+        _validate_controls(event_sink, abort_signal)
+        return AgentRun(self, limits or AgentLimits(), event_sink, abort_signal)
 
-    async def run(self, prompt: str, *, limits: AgentLimits | None = None) -> AgentResult:
-        return await self.new_run(limits=limits).run(prompt)
+    async def run(
+        self, prompt: str, *, limits: AgentLimits | None = None, event_sink: EventSink | None = None,
+        abort_signal: AbortSignal | None = None,
+    ) -> AgentResult:
+        return await self.new_run(limits=limits, event_sink=event_sink, abort_signal=abort_signal).run(prompt)
 
 
 @dataclass
@@ -166,25 +215,41 @@ class AgentRun:
 
     agent: Agent
     limits: AgentLimits = field(default_factory=AgentLimits)
+    event_sink: EventSink | None = field(default=None, repr=False)
+    abort_signal: AbortSignal | None = field(default=None, repr=False)
     _used: bool = field(default=False, init=False, repr=False)
     _id: str = field(default_factory=lambda: uuid4().hex, init=False, repr=False)
 
-    async def run(self, prompt: str) -> AgentResult:
+    async def run(
+        self, prompt: str, *, event_sink: EventSink | None = None, abort_signal: AbortSignal | None = None,
+    ) -> AgentResult:
         if self._used:
             raise AgentBoundaryError("AgentRun is single-use")
         self._used = True
         if not isinstance(self.agent, Agent) or not isinstance(self.limits, AgentLimits):
             raise TypeError("Invalid agent or limits")
+        if event_sink is not None and self.event_sink is not None and event_sink is not self.event_sink:
+            raise ValueError("AgentRun event_sink already configured")
+        if abort_signal is not None and self.abort_signal is not None and abort_signal is not self.abort_signal:
+            raise ValueError("AgentRun abort_signal already configured")
+        selected_sink = self.event_sink if event_sink is None else event_sink
+        selected_abort = self.abort_signal if abort_signal is None else abort_signal
+        _validate_controls(selected_sink, selected_abort)
+        selected_abort = _CheckedAbort(selected_abort) if selected_abort is not None else None
         _TaskInput.model_validate({"task": prompt})
         budget = _Budget(self.limits)
-        # Composition does not stream child text/reasoning into the caller's
-        # sinks. A future explicit namespaced event interface may expose it.
+        # Composition never forwards ambient text/reasoning sinks. Explicit
+        # metadata-only observations share the root event sequence.
         stream, reasoning = set_stream_sink(None), set_reasoning_sink(None)
         execution = set_execution_context(decisions={}, call_id="", step=0)
+        observer = _Emitter(selected_sink, run_id=self._id) if selected_sink is not None else None
         try:
-            text = await _execute(self.agent, prompt, budget, 0, None, self._id)
+            text = await _execute(self.agent, prompt, budget, 0, None, self._id,
+                                  parent_id=None, observer=observer, abort_signal=selected_abort)
             return AgentResult(self._id, text, budget.model_calls, budget.tool_calls)
         finally:
+            if observer is not None:
+                observer.close()
             reset_execution_context(execution)
             reset_reasoning_sink(reasoning)
             reset_stream_sink(stream)
@@ -233,7 +298,53 @@ class _BoundModel(ChatModelBase):
 
 
 async def _execute(
-    agent: Agent, prompt: str, budget: _Budget, depth: int, ceiling: frozenset[int] | None, run_id: str
+    agent: Agent, prompt: str, budget: _Budget, depth: int, ceiling: frozenset[int] | None, run_id: str,
+    *, parent_id: str | None, observer: _Emitter | None, abort_signal: AbortSignal | None,
+) -> str:
+    # Child setup is isolated even before its core loop installs an emitter.
+    # Never inherit an unrelated observer or stream abort callback from a
+    # surrounding core run. The explicit root signal is checked separately.
+    ambient, token, node_token = start_observing(None)
+    abort_token = set_stream_abort_check(None)
+
+    async def emit(kind: EventType, *, node_id: str | None = None, count: int | None = None) -> None:
+        if observer is not None:
+            await observer.emit(kind, node_id=node_id, count=count, invocation_id=run_id,
+                                parent_invocation_id=parent_id, depth=depth)
+
+    async def forward(event: RunEvent) -> None:
+        # Core model/tool lifecycle is forwarded verbatim (sans its internal
+        # run ID); invocation lifecycle includes setup and final validation.
+        if not event.type.value.startswith("run."):
+            await emit(event.type, node_id=event.node_id, count=event.character_count)
+
+    try:
+        await emit(EventType.RUN_START)
+        _check_abort(abort_signal)
+        result = await _execute_inner(agent, prompt, budget, depth, ceiling, run_id,
+                                      observer=observer, event_sink=forward if observer is not None else None,
+                                      abort_signal=abort_signal)
+        _check_abort(abort_signal)
+    except asyncio.CancelledError:
+        await emit(EventType.RUN_CANCELLED)
+        raise
+    except Exception:
+        await emit(EventType.RUN_ERROR)
+        raise
+    else:
+        # The completed invocation has a single terminal outcome. If the
+        # observing task is cancelled while delivering RUN_END, do not
+        # synthesize a contradictory second terminal event.
+        await emit(EventType.RUN_END)
+        return result
+    finally:
+        reset_stream_abort_check(abort_token)
+        stop_observing(ambient, token, node_token)
+
+
+async def _execute_inner(
+    agent: Agent, prompt: str, budget: _Budget, depth: int, ceiling: frozenset[int] | None, run_id: str,
+    *, observer: _Emitter | None, event_sink: EventSink | None, abort_signal: AbortSignal | None,
 ) -> str:
     if depth > budget.limits.max_depth:
         raise AgentBoundaryError("Delegation depth exceeded")
@@ -246,6 +357,7 @@ async def _execute(
 
     def wrap_tool(tool):
         async def invoke(arguments, scope):
+            _check_abort(abort_signal)
             budget.tool()
             # No approval decisions are inherited, and coordinates are
             # namespaced by invocation so sibling IDs cannot collide.
@@ -283,12 +395,14 @@ async def _execute(
 
     def wrap_delegate(d):
         async def invoke(arguments, scope):
+            _check_abort(abort_signal)
             budget.tool()
             # Strict validation, including no hidden inherited history argument.
             task = _TaskInput.model_validate(arguments).task
             token = set_execution_context(decisions={}, call_id="", step=0)
             try:
-                text = await _execute(d.agent, task, budget, depth + 1, _tool_ids(d.allowed_tools), uuid4().hex)
+                text = await _execute(d.agent, task, budget, depth + 1, _tool_ids(d.allowed_tools), uuid4().hex,
+                                      parent_id=run_id, observer=observer, abort_signal=abort_signal)
             finally:
                 reset_execution_context(token)
             return ToolMessage(content=text, name=d.tool_name, tool_call_id=scope.tool_call_id)
@@ -299,6 +413,7 @@ async def _execute(
         )
 
     tools = tuple(wrap_tool(t) for t in cfg.tools) + tuple(wrap_delegate(d) for d in cfg.delegates)
+    _check_abort(abort_signal)
     model = cfg.model_factory()
     if not isinstance(model, ChatModelBase):
         raise TypeError("model_factory must return ChatModelBase")
@@ -311,7 +426,8 @@ async def _execute(
         profile="autonomous", soft_tool_errors=False,
     )
     state = await loop.ainvoke(
-        {"messages": [HumanMessage(content=prompt)]}, {"configurable": {"thread_id": run_id}}
+        {"messages": [HumanMessage(content=prompt)]}, {"configurable": {"thread_id": run_id}},
+        abort_signal=abort_signal, event_sink=event_sink,
     )
     if state.get("__interrupt__") or state.get("qianzhi_stopped_reason"):
         raise AgentBoundaryError("Composed run stopped before completion")

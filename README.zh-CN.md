@@ -4,7 +4,7 @@
 
 > **轻量、可嵌入的 Python Agent 运行时与 Harness SDK。**
 
-`v0.4.0.dev2` · 开发候选 · Python 3.11+ · [Apache-2.0](LICENSE)
+`v0.4.0.dev3` · 开发候选 · Python 3.11+ · [Apache-2.0](LICENSE)
 
 `qianzhi-harness` 抽离自千智（[Qianzhi](https://github.com/hqh0421/qianzhi)）AgentOS 平台的执行内核，专注于**轻量、有序执行与进程内集成**：无需部署 PostgreSQL、Redis 或重型服务编排，核心依赖 `pydantic`、`httpx` 与 `aiosqlite`（Python 3.11 另需 `typing-extensions` 类型兼容包），即可直连 Ollama、OpenAI 兼容端点或自定义模型适配器，构建具备明确执行与恢复原语的 Agent 应用。
 
@@ -210,6 +210,33 @@ print(result.ok, result.output)
 ```
 
 ---
+
+## Agent 组合的观测与取消
+
+本开发候选为既有 `Agent.run` 与 `Agent.new_run` 增加显式、仅元数据观测：
+
+```python
+import asyncio
+
+class Abort:
+    cancelled = False
+
+    def check(self):
+        if self.cancelled:
+            raise asyncio.CancelledError()
+
+abort = Abort()
+events = []
+result = await agent.run("使用已授权工具开展研究", event_sink=events.append, abort_signal=abort)
+# 或：run = agent.new_run(event_sink=events.append, abort_signal=abort)
+# result = await run.run("使用已授权工具开展研究")
+```
+
+`AgentRunEvent` 在原内核 `RunEvent` 基础上增加不透明的 `invocation_id`、`parent_invocation_id` 与 `depth`。父子调用共享根 `AgentResult.run_id` 和全局递增序号；原内核 RunEvent 和 AgentResult 的结构不变。生命周期及可选增量字符数不包含名称、提示词、参数、正文、结果或凭证，不转发环境中已有的正文/思考流。事件仅发往显式传入的观察器；观察器故障后，整次组合运行停用该观察器。
+
+宿主可设置协作式取消信号（同步 `check()` 抛出 `asyncio.CancelledError`），或取消等待该运行的 asyncio 任务。内核在实际派发前（包括观察器回调及参数校验后）、模型重试及完成前检查取消。已开始的阻塞宿主回调仍可能完成；取消不撤回外部副作用，不保证强制中断传输。不增加自动重放或旧运行时回退。高层 Agent 仍使用本地内存快照；组合持久化重启续跑和正文 SSE 属于后续独立工作。 宿主若此前捕获了任务取消，应在适当情况下显式清除取消状态（`Task.uncancel()`）或创建新任务后再启动 Agent；未清除的取消计数会被保守视为仍需停止。
+
+如宿主需要在整批模型工具调用中预先拒绝可确认的非法请求，可显式启用[严格工具批次预检](docs/strict-tool-batches.md)。它不提供跨工具事务，也不替代宿主权限判断。
 
 ## 目录结构
 
