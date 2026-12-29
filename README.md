@@ -4,7 +4,7 @@
 
 > **An embeddable Python agent runtime and harness SDK.**
 
-`v0.4.0.dev5` · Development candidate · Python 3.11+ · [Apache-2.0](LICENSE)
+`v0.4.0.dev6` · Development candidate · Python 3.11+ · [Apache-2.0](LICENSE)
 
 qianzhi-harness extracts the execution core from the [Qianzhi](https://github.com/hqh0421/qianzhi) AgentOS platform. Designed for lightweight, ordered, in-process execution. Its core depends on pydantic, httpx and aiosqlite, plus the typing-extensions backport on Python 3.11. Build agents with explicit orchestration and recovery primitives against Ollama, OpenAI-compatible endpoints or a custom model adapter without deploying PostgreSQL, Redis or a heavyweight orchestration service.
 
@@ -208,6 +208,8 @@ def verifier(candidate: str) -> VerifyVerdict:
 result = asyncio.run(run_verify_refine(generator=generator, verifier=verifier, max_rounds=3))
 print(result.ok, result.output)
 ```
+
+A verifier can return `VerifyVerdict(ok=False, stop_reason="budget_denied")` to terminate unsuccessfully without another generation. Check `result.termination` (`verified`, `stopped`, or `max_rounds`); only `result.ok` means verification succeeded.
 
 ---
 
