@@ -221,4 +221,10 @@ ruff check src tests
 
 ## 开源许可（License）
 
-本独立 SDK 基于 [Apache License 2.0](LICENSE) 开源发布（SPDX：`Apache-2.0`）。在遵守许可条款的前提下，你可以使用、修改、分发及在商业项目中集成此 SDK。千智 AgentOS 平台采用独立的 AGPL-3.0-only 开源许可及独立商业授权；本 SDK 的许可不会改变千智平台或本仓库范围之外代码的许可。请参阅各仓库的 LICENSE。
+本独立 SDK 基于 [Apache License 2.0](LICENSE) 开源发布（SPDX：`Apache-2.0`）。在遵守许可条款的前提下，你可以使用、修改、分发及在商业项目中集成此 SDK。千智 AgentOS 平台采用独立的 AGPL-3.0-only 开源许可，其他商业授权须与相应权利人另行签订书面协议；本 SDK 的许可不会改变千智平台或本仓库范围之外代码的许可。请参阅各仓库的 LICENSE。
+
+## 社区协作
+
+- [贡献指南](CONTRIBUTING.md)
+- [社区行为准则](CODE_OF_CONDUCT.md)
+- [安全政策](SECURITY.md)：疑似漏洞应私密报告，不要在公开 Issue 中披露细节。

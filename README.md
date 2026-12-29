@@ -221,4 +221,10 @@ For bug reports or proposals, open a [GitHub issue](https://github.com/hqh0421/q
 
 ## License
 
-This independent SDK is distributed under the [Apache License 2.0](LICENSE) (SPDX: `Apache-2.0`). You may use, modify, distribute and integrate it in commercial applications subject to its license terms. The separate Qianzhi AgentOS platform is licensed under AGPL-3.0-only with separate commercial licensing; this SDK license does not relicense the platform or grant rights outside this repository. See the respective repository licenses.
+This independent SDK is distributed under the [Apache License 2.0](LICENSE) (SPDX: `Apache-2.0`). You may use, modify, distribute and integrate it in commercial applications subject to its license terms. The separate Qianzhi AgentOS platform is licensed under AGPL-3.0-only; alternative commercial licensing requires a separate written agreement with the applicable rights holders; this SDK license does not relicense the platform or grant rights outside this repository. See the respective repository licenses.
+
+## Community resources
+
+- [Contributing guide](CONTRIBUTING.md)
+- [Code of conduct](CODE_OF_CONDUCT.md)
+- [Security policy](SECURITY.md): report suspected vulnerabilities privately; do not disclose details in public issues.
