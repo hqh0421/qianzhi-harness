@@ -419,11 +419,24 @@ class OutputSchemaMiddleware(Middleware):
 
 @dataclass(frozen=True)
 class VerifyVerdict:
-    """Deterministic verifier outcome for ``run_verify_refine``."""
+    """Deterministic verifier outcome for ``run_verify_refine``.
+
+    ``ok=True`` accepts the candidate. ``ok=False`` normally requests another
+    round; supply a non-empty ``stop_reason`` to terminate unsuccessfully
+    without invoking the generator again (for example, a host budget denial).
+    """
 
     ok: bool
     feedback: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    stop_reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.stop_reason is not None:
+            if not isinstance(self.stop_reason, str) or not self.stop_reason.strip():
+                raise ValueError("stop_reason must be a non-empty string")
+            if self.ok:
+                raise ValueError("stop_reason is only valid for an unsuccessful verdict")
 
 
 @dataclass(frozen=True)
@@ -435,6 +448,14 @@ class VerifyRefineResult(Generic[AnyT]):
     rounds: int
     last_feedback: str
     metadata: dict[str, Any] = field(default_factory=dict)
+    stop_reason: str | None = None
+
+    @property
+    def termination(self) -> Literal["verified", "stopped", "max_rounds"]:
+        """Distinguish a verified result from an early stop or exhausted rounds."""
+        if self.ok:
+            return "verified"
+        return "stopped" if self.stop_reason is not None else "max_rounds"
 
 
 async def run_react(
@@ -543,7 +564,12 @@ async def run_verify_refine(
     verifier: Callable[[AnyT], VerifyVerdict | Awaitable[VerifyVerdict]],
     max_rounds: int = 3,
 ) -> VerifyRefineResult[AnyT]:
-    """Run Paradigm 4: generate -> deterministic verify -> refine with feedback."""
+    """Generate, verify and refine, with explicit unsuccessful early termination.
+
+    An unsuccessful verdict with a stop reason returns that round's candidate,
+    feedback and metadata immediately. It is not a successful verification and
+    no additional generation or verification is attempted.
+    """
     if max_rounds < 1:
         raise ValueError("max_rounds must be >= 1")
     feedback: str | None = None
@@ -555,13 +581,19 @@ async def run_verify_refine(
         if inspect.isawaitable(verdict):
             verdict = await verdict
         last_verdict = verdict
-        if verdict.ok:
+        stop_reason = getattr(verdict, "stop_reason", None)
+        if stop_reason is not None and (
+            verdict.ok or not isinstance(stop_reason, str) or not stop_reason.strip()
+        ):
+            raise ValueError("stop_reason requires an unsuccessful verdict and a non-empty string")
+        if verdict.ok or stop_reason is not None:
             return VerifyRefineResult(
-                ok=True,
+                ok=bool(verdict.ok),
                 output=candidate,
                 rounds=round_idx,
                 last_feedback=verdict.feedback,
                 metadata=dict(verdict.metadata),
+                stop_reason=stop_reason,
             )
         feedback = verdict.feedback
     return VerifyRefineResult(
