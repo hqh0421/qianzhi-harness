@@ -4,7 +4,7 @@
 
 > **轻量、可嵌入的 Python Agent 运行时与 Harness SDK。**
 
-`v0.3.0.dev0` · 开发候选 · Python 3.11+ · [Apache-2.0](LICENSE)
+`v0.4.0.dev0` · 开发候选 · Python 3.11+ · [Apache-2.0](LICENSE)
 
 `qianzhi-harness` 抽离自千智（[Qianzhi](https://github.com/hqh0421/qianzhi)）AgentOS 平台的执行内核，专注于**轻量、有序执行与进程内集成**：无需部署 PostgreSQL、Redis 或重型服务编排，核心依赖 `pydantic`、`httpx` 与 `aiosqlite`（Python 3.11 另需 `typing-extensions` 类型兼容包），即可直连 Ollama、OpenAI 兼容端点或自定义模型适配器，构建具备明确执行与恢复原语的 Agent 应用。
 
@@ -28,6 +28,8 @@
 - **高代码 Agent 组合**：显式 Agent 配置、有界顺序委托、子 Agent 上下文隔离和宿主授予的工具权限。
 - **状态图与安全恢复**：显式节点、条件路由、SQLite 检查点；已派发但未确认的节点不会自动重放。
 - **统一工具与运行事件**：参数规范化、显式注册、宿主策略，可选 OpenAI 兼容 SSE 模型流、工具参数分片聚合及无正文生命周期事件。
+- **严格审批恢复：** 精确待决令牌、原子分批决定，已领取的审批不盲重放（[指南](docs/approval-recovery.zh-CN.md)）；支持 SQLite、内存和可选 PostgreSQL 存储。
+- **可选持久执行账本：** 宿主可信业务操作 ID、回执绑定与未知结果拒绝盲重放（[指南](docs/execution-ledger.zh-CN.md)）。普通工具仍由宿主负责幂等。
 - **官方协议适配**：可选 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)（stdio / Streamable HTTP）及 [A2A Python SDK](https://github.com/a2aproject/a2a-python)（A2A 1.0 一元 JSON-RPC、Agent Card、任务、产物和本地接入服务）。
 
 Harness 是执行与恢复 SDK，不是企业服务端、租户隔离或工具沙箱，也不保证外部副作用恰好执行一次。宿主负责鉴权、授权、预算、资源权限、密钥、幂等与验收。工具能力取决于模型，模型输出不保证确定性。A2A 接入服务仅限单进程本地回环演示，尚不支持持久任务、协议流式/推送和远程附件。宿主若安装 OpenTelemetry 导出器，在导入官方 SDK 前明确配置其观测策略（例如设置 `OTEL_INSTRUMENTATION_A2A_SDK_ENABLED=false` 关闭旧版 tracing）；Harness 不会启动外部导出器。
@@ -73,6 +75,7 @@ python -m pip install -e ".[dev]"
 # 可选官方协议适配
 python -m pip install ".[mcp]"
 python -m pip install ".[a2a]"
+python -m pip install ".[postgres]"
 python -m pip install ".[all]"
 ```
 

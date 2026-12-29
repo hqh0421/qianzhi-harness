@@ -114,8 +114,8 @@ class StateUpdate:
 class ToolScope:
     """工具执行时的循环坐标：调用 ID 与当轮状态。
 
-    ``tool_call_id`` 不可伪造：它来自模型返回的 ``tool_calls``，不是工具入参。
-    幂等账本、审批绑定、结果配对都靠它。
+    ``tool_call_id`` 来自模型返回的 ``tool_calls``，不是工具入参。
+    它仅作消息相关性标识，不是可信身份或业务幂等键。
     """
 
     tool_call_id: str

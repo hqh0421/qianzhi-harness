@@ -1,5 +1,6 @@
 """Qianzhi-Harness SDK public surface."""
 
+from qianzhi_harness.engine.approvals import ApprovalError, ApprovalRecoveryRequired
 from qianzhi_harness.agent import Agent, AgentBoundaryError, AgentConfig, AgentDelegation, AgentLimits, AgentResult, AgentRun
 from qianzhi_harness.events import EventSink, EventType, RunEvent
 from qianzhi_harness.graph import (
@@ -15,6 +16,10 @@ from qianzhi_harness.graph import (
     SqliteGraphStore,
     StateGraph,
 )
+from qianzhi_harness.ledger import (
+    OperationBinding, OperationConflict, OperationDenied, OperationError, OperationKey,
+    OperationReceipt, OperationRecoveryRequired, SqliteExecutionLedger, bind_operation, durable_tool,
+)
 from qianzhi_harness.mcp import MCPConnectionError, MCPConnector, MCPServerConfig
 from qianzhi_harness.toolkit import HostContext, ToolRegistry, function_tool
 from qianzhi_harness.engine import (
@@ -27,6 +32,7 @@ from qianzhi_harness.engine import (
     HostTool,
     HumanMessage,
     InMemoryAgentStore,
+    QianzhiAgentStore,
     LoopRequest,
     Middleware,
     ModelCall,
@@ -71,13 +77,16 @@ from qianzhi_harness.profiles import (
 from qianzhi_harness.runtime import BudgetGuardMiddleware, ModelStreamError, OpenAICompatibleChatModel, create_harness_loop
 from qianzhi_harness.sqlite_store import SqliteAgentStore
 
-__version__ = "0.3.0.dev0"
+__version__ = "0.4.0.dev0"
 
 __all__ = [
     "__version__",
+    "ApprovalError", "ApprovalRecoveryRequired",
     "Agent", "AgentBoundaryError", "AgentConfig", "AgentDelegation", "AgentLimits", "AgentResult", "AgentRun",
     "ConditionalRoute", "END", "GraphBudgetExceeded", "GraphCheckpoint", "GraphConflictError", "GraphError",
     "GraphRecoveryRequired", "GraphStore", "InMemoryGraphStore", "SqliteGraphStore", "StateGraph",
+    "OperationBinding", "OperationConflict", "OperationDenied", "OperationError", "OperationKey",
+    "OperationReceipt", "OperationRecoveryRequired", "SqliteExecutionLedger", "bind_operation", "durable_tool",
     "MCPConnectionError", "MCPConnector", "MCPServerConfig",
     "HostContext", "ToolRegistry", "function_tool", "EventSink", "EventType", "RunEvent", "ModelStreamError",
     "AIMessage",
@@ -96,6 +105,7 @@ __all__ = [
     "HostTool",
     "HumanMessage",
     "InMemoryAgentStore",
+    "QianzhiAgentStore",
     "LAYER_ORDER",
     "LoopRequest",
     "Middleware",

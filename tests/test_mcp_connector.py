@@ -131,9 +131,12 @@ async def test_http_real_session_and_result_error(http_server):
 
 @pytest.mark.asyncio
 async def test_timeout_quarantines_no_automatic_replay():
-    async with MCPConnector([stdio("slow", "echo", timeout=2)]) as c:
+    # A shared deadline covers cold stdio startup as well as call execution.
+    # Leave startup headroom on slower CI hosts while deliberately exceeding
+    # the call deadline; test the quarantine semantics, not import speed.
+    async with MCPConnector([stdio("slow", "echo", timeout=8)]) as c:
         tools = {t.name: t for t in c.tools}
-        result = await tools["mcp_local__slow"].ainvoke({"seconds": 5}, scope=scope("1"))
+        result = await tools["mcp_local__slow"].ainvoke({"seconds": 20}, scope=scope("1"))
         assert result.status == "error" and "unknown" in result.content
         result = await tools["mcp_local__echo"].ainvoke({"value": "no"}, scope=scope("2"))
         assert result.status == "error" and "host review" in result.content

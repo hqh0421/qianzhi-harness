@@ -302,6 +302,7 @@ async def test_function_approval_suspend_and_resume_through_public_loop(tmp_path
     paused = await loop.ainvoke({"messages": [HumanMessage(content="add")]}, cfg)
     assert "__interrupt__" in paused and not executed
     resumed = await loop.ainvoke({"qianzhi_resume_decisions": {
-        "approval-1": {"approved": True, "approval_key": "trusted-user:add:4"}
+        "approval-1": {"approved": True, "approval_key": "trusted-user:add:4",
+                       "approval_token": paused["__interrupt__"][0].value["approval_token"]}
     }}, cfg)
     assert executed == [4] and resumed["messages"][-1].content == "done"

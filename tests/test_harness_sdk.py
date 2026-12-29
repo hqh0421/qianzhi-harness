@@ -151,7 +151,7 @@ async def test_suspend_approval_and_sqlite_resume(tmp_path: Path) -> None:
     pending = await store.load_pending_approvals("t-approve")
     assert "call-9" in pending
 
-    resumed = await loop.ainvoke({"qianzhi_resume_decisions": {"call-9": {"approved": True}}}, cfg)
+    resumed = await loop.ainvoke({"qianzhi_resume_decisions": {"call-9": {"approved": True, "approval_token": paused["__interrupt__"][0].value["approval_token"]}}}, cfg)
     assert resumed["messages"][-1].content == "all done"
     assert any(isinstance(m, ToolMessage) and "applied:p1" in m.content for m in resumed["messages"])
 

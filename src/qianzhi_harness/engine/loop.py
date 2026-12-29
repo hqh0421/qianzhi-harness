@@ -16,8 +16,8 @@
   payload 落进 ``agent_pending_approvals``，运行以 ``waiting_approval`` 返回。
 
 ``resume decisions``（``{call_id: decision}``）写入挂起表后重放：工具节点重跑，
-``request_approval`` 命中同 ``call_id`` 的决定直接继续（副作用账本保证已执行的
-调用不会重复产生外部效果）；决定消费完毕后清空挂起表。
+``request_approval`` 命中同 ``call_id`` 的决定直接继续（普通工具由宿主负责幂等；
+显式 durable_tool 可阻止未知副作用自动重放）；决定消费完毕后清空挂起表。
 
 挂起/恢复的两条顺序铁律见 ``engine/suspend.py`` 文档。
 """
@@ -29,6 +29,7 @@ from collections.abc import AsyncIterator, Sequence
 from inspect import isawaitable
 from typing import Any
 
+from qianzhi_harness.engine.approvals import ApprovalDecision, ApprovalError, ApprovalRecoveryRequired
 from qianzhi_harness.engine.hooks import HarnessHook, apply_hooks
 from qianzhi_harness.engine.messages import SystemMessage, ToolMessage, coerce_message
 from qianzhi_harness.engine.middleware import (
@@ -200,12 +201,15 @@ class AgentLoop:
 
     # -------------------------------------------------------------- 工具一步
 
-    async def _tools_step(self, state: dict[str, Any], decisions: dict[str, dict[str, Any]] | None) -> dict[str, Any]:
+    async def _tools_step(self, state: dict[str, Any], decisions: dict[str, ApprovalDecision] | None) -> dict[str, Any]:
         messages = state.get("messages") or ()
         last = messages[-1] if messages else None
         calls = list(getattr(last, "tool_calls", None) or ())
         if not calls:
             return state
+        ids = [call.get("id") for call in calls]
+        if any(type(key) is not str or not key for key in ids) or len(set(ids)) != len(ids):
+            raise ApprovalError("Tool step requires unique non-empty tool call IDs")
         step = int(state.get("qianzhi_model_calls") or 0)
         results = await asyncio.gather(
             *(self._invoke_tool(call, state, decisions, step) for call in calls),
@@ -227,7 +231,7 @@ class AgentLoop:
                 emitted.append(item)
         if suspensions:
             # 挂起语义与上游节点级重放一致：本步全部工具调用的结果丢弃，状态停在
-            # ``agent`` 步快照（重放时账本保证幂等）；挂起 payload 逐个落库。
+            # ``agent`` 步快照（普通工具由宿主负责幂等；durable_tool 拒绝未知重放）；挂起 payload 逐个落库。
             out["__suspend_payloads__"] = [item.payload for item in suspensions]
             return self._merge_state(state, out)
         out["messages"] = emitted
@@ -237,7 +241,7 @@ class AgentLoop:
         self,
         call: dict[str, Any],
         state: dict[str, Any],
-        decisions: dict[str, dict[str, Any]] | None,
+        decisions: dict[str, ApprovalDecision] | None,
         step: int,
     ) -> Any:
         node_id = new_node_id()
@@ -248,7 +252,9 @@ class AgentLoop:
             failed = any(isinstance(m, ToolMessage) and m.status == "error" for m in messages)
             await emit_event(EventType.TOOL_ERROR if failed else EventType.TOOL_END, node_id=node_id)
             return outcome
-        except SuspendApproval:
+        except SuspendApproval as exc:
+            if exc.payload.get("call_id") != call.get("id"):
+                raise ApprovalError("Approval payload does not match the current tool call") from None
             await emit_event(EventType.TOOL_SUSPENDED, node_id=node_id)
             raise
         except asyncio.CancelledError:
@@ -262,7 +268,7 @@ class AgentLoop:
         self,
         call: dict[str, Any],
         state: dict[str, Any],
-        decisions: dict[str, dict[str, Any]] | None,
+        decisions: dict[str, ApprovalDecision] | None,
         step: int,
     ) -> Any:
         name = str(call.get("name") or "")
@@ -393,13 +399,31 @@ class AgentLoop:
 
         resume_decisions = None
         stored = await store.load_latest(thread_id)
+        current_checkpoint_id = stored.checkpoint_id if stored else None
 
-        if isinstance(value, dict) and "qianzhi_resume_decisions" in value:
-            resume_decisions = value.pop("qianzhi_resume_decisions")
-            if stored is None:
-                raise ValueError("Cannot resume approvals without an existing snapshot")
-            await store.record_decisions(thread_id, resume_decisions)
-            state = stored.state
+        resume_requested = isinstance(value, dict) and "qianzhi_resume_decisions" in value
+        if not resume_requested:
+            status = getattr(store, "approval_state", None)
+            load_pending = getattr(store, "load_pending_approvals", None)
+            approval_state = await status(thread_id) if callable(status) else (
+                "legacy" if callable(load_pending) and await load_pending(thread_id) else None
+            )
+            if approval_state is not None:
+                raise ApprovalRecoveryRequired("Pending or claimed approval round; use exact-token resume or host recovery")
+
+        if resume_requested:
+            submitted = value["qianzhi_resume_decisions"]
+            if stored is None or stored.next_step != "tools":
+                raise ApprovalError("Cannot resume without a current approval checkpoint")
+            consume = getattr(store, "consume_approval_decisions", None)
+            if not callable(consume):
+                raise ApprovalRecoveryRequired("Checkpointer does not implement atomic approval resume")
+            outcome = await consume(thread_id, stored.checkpoint_id, submitted)
+            state = dict(stored.state)
+            if outcome.remaining:
+                state["__interrupt__"] = tuple(SuspendApproval(item) for item in outcome.remaining)
+                return state
+            resume_decisions = outcome.decisions
             # 审批恢复重放标记（瞬态）：middleware 以此识别「恢复后的第一个模型
             # 步」，注入计划完成引导（19/FR-1）——恢复消息的用户措辞不再决定
             # 模型是否继续完成既有计划。写快照无害（下次全新运行不含此键）。
@@ -407,8 +431,8 @@ class AgentLoop:
             next_step = stored.next_step or "agent"
         elif isinstance(value, dict) and "qianzhi_replay_from" in value:
             # 时间旅行回放（19/FR-5，LangGraph time-travel 对齐）：从指定快照
-            # 重放，不注入审批决定——工具副作用由幂等账本把守（已执行的调用
-            # 重放时命中既有结果，不重复产生外部效果）。
+            # 重放，不注入审批决定——普通工具由宿主负责幂等；
+            # durable_tool 只返回已确认回执，未知结果不自动重放。
             replay_id = str(value["qianzhi_replay_from"] or "")
             stored = await store.load_snapshot(thread_id, replay_id)
             if stored is None:
@@ -416,6 +440,7 @@ class AgentLoop:
                     f"Replay snapshot not found: checkpoint_id={replay_id}. "
                     "Operator action: pick a checkpoint_id from GraphRuntime.history()."
                 )
+            current_checkpoint_id = stored.checkpoint_id
             state = stored.state
             next_step = stored.next_step or "agent"
         elif value is None:
@@ -447,32 +472,37 @@ class AgentLoop:
                     if gate_update:
                         state = self._merge_state(state, gate_update)
                         next_step = "agent"
-                        await save_snapshot_resilient(store, thread_id, state, next_step=next_step, step=step)
+                        current_checkpoint_id = await save_snapshot_resilient(store, thread_id, state, next_step=next_step, step=step)
                         continue
                 next_step = route or ""
-                await save_snapshot_resilient(store, thread_id, state, next_step=next_step, step=step)
+                current_checkpoint_id = await save_snapshot_resilient(store, thread_id, state, next_step=next_step, step=step)
                 if route is None:
                     return state
                 continue
 
             if next_step == "tools":
                 state = await self._tools_step(state, resume_decisions)
+                resume_decisions = None  # A decision may never leak into a later model/tool step.
                 step += 1
                 state["qianzhi_step"] = step
                 suspended = state.pop("__suspend_payloads__", None)
                 if suspended:
                     if self.execution_mode:
                         state["qianzhi_execution_mode"] = self.execution_mode
-                    for payload in suspended:
-                        await store.save_pending_approval(thread_id, payload)
-                    await save_snapshot_resilient(store, thread_id, state, next_step="tools", step=step)
+                    save_approval = getattr(store, "save_approval_checkpoint", None)
+                    if not callable(save_approval):
+                        raise ApprovalRecoveryRequired("Checkpointer does not implement atomic approval suspension")
+                    suspended = await save_approval(
+                        thread_id, state, payloads=suspended, step=step,
+                        expected_checkpoint_id=current_checkpoint_id,
+                    )
                     # ``__interrupt__`` 的全仓消费契约是 ``SuspendApproval`` 对象面
                     # （``.id`` / ``.value``，见 suspend.py 与 native_response 投影）；
                     # 这里曾误写成裸 payload dict，投影读不到挂起就丢审批请求。
                     state["__interrupt__"] = tuple(SuspendApproval(payload) for payload in suspended)
                     return state
                 next_step = "agent"
-                await save_snapshot_resilient(store, thread_id, state, next_step=next_step, step=step)
+                current_checkpoint_id = await save_snapshot_resilient(store, thread_id, state, next_step=next_step, step=step)
                 await store.clear_pending_approvals(thread_id)
                 continue
 

@@ -24,6 +24,9 @@ This roadmap is directional, not a release commitment. Completed capabilities ar
 
 ### 0.4 — Reliable execution
 
+- [x] Opt-in durable SQLite Python tool claims, bound receipts and fail-closed reconciliation.
+- [x] Strict approval tokens and atomic approval rounds for SQLite, in-memory and PostgreSQL checkpoints.
+
 - [ ] Durable execution ledger, stable operation identity, receipt reconciliation, cancellation and recovery boundaries.
 - [ ] Durable human approval and authorization revalidation, cross-process failure injection.
 - [ ] Composable middleware, shared budgets, optional persistence adapters and redacted observability.

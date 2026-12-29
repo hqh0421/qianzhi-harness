@@ -30,7 +30,7 @@ python -m pytest -v
 ruff check src tests
 ```
 
-Tests live in [tests/](tests/). Prefer synthetic inputs, in-memory/temporary SQLite stores and test model adapters; never require live provider credentials or customer data for regression tests. Keep only deterministic, reusable unit, integration, and regression tests in tests/. One-off debugging, exploratory comparisons, ad hoc verification scripts, logs and generated evidence belong outside the repository or in the ignored .local-qa/ directory. The SDK CI matrix covers Python 3.11, 3.12, and 3.13 with base and all extras; record checks actually executed and any skipped checks in the PR.
+Tests live in [tests/](tests/). Prefer synthetic inputs, in-memory/temporary SQLite stores and test model adapters; never require live provider credentials or customer data for regression tests. Keep only deterministic, reusable unit, integration, and regression tests in tests/. One-off debugging, exploratory comparisons, ad hoc verification scripts, logs and generated evidence belong outside the repository or in the ignored .local-qa/ directory. The SDK CI matrix covers Python 3.11, 3.12, and 3.13 with base and all extras, plus a disposable PostgreSQL approval integration job; record checks actually executed and any skipped checks in the PR.
 
 ### Submitting a pull request
 
@@ -68,7 +68,7 @@ python -m pytest -v
 ruff check src tests
 ```
 
-测试位于 [tests/](tests/)。优先使用合成输入、内存/临时 SQLite 存储和测试模型适配器，回归测试不应依赖真实服务商凭据或客户数据。tests/ 只保留可重复、可长期维护的单元、集成和回归测试。一次性排障、探索性对照、临时验收脚本、日志与生成证据保留在仓库外或已忽略的 .local-qa/ 目录。SDK CI 矩阵覆盖 Python 3.11、3.12、3.13 的基础及全量可选依赖，请在 PR 中如实说明已执行和跳过的检查。
+测试位于 [tests/](tests/)。优先使用合成输入、内存/临时 SQLite 存储和测试模型适配器，回归测试不应依赖真实服务商凭据或客户数据。tests/ 只保留可重复、可长期维护的单元、集成和回归测试。一次性排障、探索性对照、临时验收脚本、日志与生成证据保留在仓库外或已忽略的 .local-qa/ 目录。SDK CI 矩阵覆盖 Python 3.11、3.12、3.13 的基础及全量可选依赖，以及独立临时 PostgreSQL 审批集成测试，请在 PR 中如实说明已执行和跳过的检查。
 
 ### 提交 Pull Request
 

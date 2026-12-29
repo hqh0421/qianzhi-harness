@@ -4,7 +4,7 @@
 
 > **An embeddable Python agent runtime and harness SDK.**
 
-`v0.3.0.dev0` · Development candidate · Python 3.11+ · [Apache-2.0](LICENSE)
+`v0.4.0.dev0` · Development candidate · Python 3.11+ · [Apache-2.0](LICENSE)
 
 qianzhi-harness extracts the execution core from the [Qianzhi](https://github.com/hqh0421/qianzhi) AgentOS platform. Designed for lightweight, ordered, in-process execution. Its core depends on pydantic, httpx and aiosqlite, plus the typing-extensions backport on Python 3.11. Build agents with explicit orchestration and recovery primitives against Ollama, OpenAI-compatible endpoints or a custom model adapter without deploying PostgreSQL, Redis or a heavyweight orchestration service.
 
@@ -28,6 +28,8 @@ qianzhi-harness extracts the execution core from the [Qianzhi](https://github.co
 - **High-code Agent composition:** explicit Agent configuration and bounded, sequential delegation with isolated child context and host-granted tool capabilities.
 - **State graph and recovery:** explicit nodes, conditional routing and SQLite checkpoints. A node whose result is unknown after dispatch is not automatically replayed.
 - **Unified toolkit and event stream:** normalized tool arguments, explicit registration and host policies; optional OpenAI-compatible SSE model streaming, tool-fragment aggregation and content-free lifecycle events.
+- **Strict approval recovery:** exact pending approval tokens, atomic staged decisions and no blind claimed-round replay ([guide](docs/approval-recovery.md)); SQLite, in-memory and optional PostgreSQL stores.
+- **Optional durable tool ledger:** explicit host-owned operation IDs, receipt-bound claims and fail-closed reconciliation ([guide](docs/execution-ledger.md)). Plain tools still require host-managed idempotency.
 - **Official protocol integrations:** optional [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) (stdio / Streamable HTTP) and [A2A Python SDK](https://github.com/a2aproject/a2a-python) (A2A 1.0 unary JSON-RPC, cards/tasks/artifacts and local integration server).
 
 The SDK supplies execution and recovery primitives, not an enterprise service, tenant isolation, a tool sandbox, guaranteed exactly-once side effects or a production A2A server. The host owns authentication, authorization, budgets, credentials, resource access, idempotency and end-to-end validation. Tool support depends on the selected model; model outputs are not guaranteed deterministic. A2A local server is single-process and loopback-only; persistent tasks, protocol streaming/push and remote attachments are not implemented. Explicitly configure the official SDK's telemetry policy before import when a host installs an OpenTelemetry exporter (for example, set `OTEL_INSTRUMENTATION_A2A_SDK_ENABLED=false` to disable its legacy tracing). The Harness does not start an external exporter.
@@ -73,6 +75,7 @@ python -m pip install -e ".[dev]"
 # Optional official protocol integrations
 python -m pip install ".[mcp]"
 python -m pip install ".[a2a]"
+python -m pip install ".[postgres]"
 python -m pip install ".[all]"
 ```
 

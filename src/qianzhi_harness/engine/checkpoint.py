@@ -24,6 +24,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from qianzhi_harness.engine.approvals import (
+    ApprovalError, ApprovalRecoveryRequired, ApprovalResume, build_resume, prepare_pending, validate_decisions,
+)
 from qianzhi_harness.engine.messages import message_from_snapshot
 
 __all__ = [
@@ -149,19 +152,11 @@ class QianzhiAgentStore:
         column = await (
             await self._connection.execute(
                 "SELECT 1 FROM information_schema.columns "
-                "WHERE table_name = 'agent_graph_snapshots' AND column_name = 'state_json'"
+                "WHERE table_schema = current_schema() AND table_name = 'agent_graph_snapshots' AND column_name = 'state_json'"
             )
         ).fetchone()
         if column is None:
-            # Phase 2 旧形态（values_json）：无存量生产数据，直接重建为 Phase 5 形状
-            await self._connection.execute("DROP TABLE IF EXISTS agent_graph_snapshots CASCADE")
-            await self._connection.execute(
-                "CREATE TABLE agent_graph_snapshots ("
-                "thread_id text NOT NULL, checkpoint_id text NOT NULL, "
-                "step bigint NOT NULL, next_step text, schema_version integer NOT NULL, "
-                "state_json jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), "
-                "PRIMARY KEY (thread_id, checkpoint_id))"
-            )
+            raise ApprovalRecoveryRequired("Legacy PostgreSQL snapshot schema requires explicit migration; no data dropped")
         await self._connection.execute(
             "CREATE INDEX IF NOT EXISTS ix_agent_graph_snapshots_thread_step "
             "ON agent_graph_snapshots (thread_id, step DESC, checkpoint_id DESC)"
@@ -178,6 +173,11 @@ class QianzhiAgentStore:
             "thread_id text NOT NULL, call_id text NOT NULL, payload_json jsonb NOT NULL, "
             "decision_json jsonb, created_at timestamptz NOT NULL DEFAULT now(), "
             "decided_at timestamptz, PRIMARY KEY (thread_id, call_id))"
+        )
+        await self._connection.execute(
+            "CREATE TABLE IF NOT EXISTS agent_approval_rounds ("
+            "thread_id text PRIMARY KEY, checkpoint_id text NOT NULL, "
+            "phase text NOT NULL CHECK(phase IN ('waiting','claimed')))"
         )
 
     async def save_snapshot(
@@ -321,8 +321,112 @@ class QianzhiAgentStore:
         await self._connection.execute(
             "DELETE FROM agent_pending_approvals WHERE thread_id = %s", (thread_id,)
         )
+        await self._connection.execute(
+            "DELETE FROM agent_approval_rounds WHERE thread_id = %s", (thread_id,)
+        )
 
     # ── 审批挂起 ────────────────────────────────────────────────────────
+
+    def _require_strict_connection(self) -> None:
+        # The host must lend one dedicated idle autocommit psycopg connection
+        # per active run. Otherwise transaction() can be only a savepoint of
+        # unrelated work, allowing dispatch before a durable approval claim.
+        if getattr(self._connection, "autocommit", None) is not True or int(
+            getattr(getattr(self._connection, "info", None), "transaction_status", -1)
+        ) != 0:
+            raise ApprovalRecoveryRequired("Strict PostgreSQL approval requires a dedicated idle autocommit connection")
+
+    async def approval_state(self, thread_id: str) -> str | None:
+        row = await (await self._connection.execute(
+            "SELECT phase FROM agent_approval_rounds WHERE thread_id=%s", (thread_id,),
+        )).fetchone()
+        if row is not None:
+            return str(row["phase"])
+        row = await (await self._connection.execute(
+            "SELECT 1 FROM agent_pending_approvals WHERE thread_id=%s LIMIT 1", (thread_id,),
+        )).fetchone()
+        return "legacy" if row is not None else None
+
+    async def _approval_latest(self, thread_id: str) -> Any:
+        return await (await self._connection.execute(
+            "SELECT checkpoint_id FROM agent_thread_latest WHERE thread_id=%s FOR UPDATE", (thread_id,),
+        )).fetchone()
+
+    async def _approval_round(self, thread_id: str) -> Any:
+        return await (await self._connection.execute(
+            "SELECT checkpoint_id,phase FROM agent_approval_rounds WHERE thread_id=%s FOR UPDATE", (thread_id,),
+        )).fetchone()
+
+    async def save_approval_checkpoint(
+        self, thread_id: str, state: dict[str, Any], *,
+        payloads: list[dict[str, Any]], step: int, expected_checkpoint_id: str | None,
+    ) -> tuple[dict[str, Any], ...]:
+        pending = prepare_pending(payloads)
+        self._require_strict_connection()
+        checkpoint_id = uuid.uuid4().hex
+        payload = json.dumps(_state_payload(state), ensure_ascii=False, allow_nan=False)
+        async with self._connection.transaction():
+            latest = await self._approval_latest(thread_id)
+            if latest is None or latest["checkpoint_id"] != expected_checkpoint_id:
+                raise ApprovalError("Approval suspension checkpoint is stale")
+            active = await self._approval_round(thread_id)
+            if active is not None and (active["checkpoint_id"] != expected_checkpoint_id or active["phase"] != "claimed"):
+                raise ApprovalRecoveryRequired("Do not replace an active approval round")
+            if active is None:
+                old = await (await self._connection.execute(
+                    "SELECT 1 FROM agent_pending_approvals WHERE thread_id=%s LIMIT 1", (thread_id,),
+                )).fetchone()
+                if old is not None:
+                    raise ApprovalRecoveryRequired("Legacy approval rows need explicit host reconciliation")
+            await self._connection.execute(
+                "INSERT INTO agent_graph_snapshots(thread_id,checkpoint_id,step,next_step,schema_version,state_json) "
+                "VALUES(%s,%s,%s,'tools',%s,%s)", (thread_id,checkpoint_id,step,SNAPSHOT_SCHEMA_VERSION,payload),
+            )
+            await self._set_latest_pointer(thread_id,checkpoint_id)
+            await self._connection.execute("DELETE FROM agent_pending_approvals WHERE thread_id=%s", (thread_id,))
+            for key,item in pending.items():
+                await self._connection.execute(
+                    "INSERT INTO agent_pending_approvals(thread_id,call_id,payload_json) VALUES(%s,%s,%s)",
+                    (thread_id,key,json.dumps(item,ensure_ascii=False)),
+                )
+            await self._connection.execute(
+                "INSERT INTO agent_approval_rounds(thread_id,checkpoint_id,phase) VALUES(%s,%s,'waiting') "
+                "ON CONFLICT(thread_id) DO UPDATE SET checkpoint_id=EXCLUDED.checkpoint_id,phase='waiting'",
+                (thread_id,checkpoint_id),
+            )
+        return tuple(pending.values())
+
+    async def consume_approval_decisions(
+        self,thread_id: str,checkpoint_id: str,decisions: dict[str, dict[str, Any]],
+    ) -> ApprovalResume:
+        self._require_strict_connection()
+        async with self._connection.transaction():
+            latest = await self._approval_latest(thread_id)
+            active = await self._approval_round(thread_id)
+            if latest is None or active is None or latest["checkpoint_id"] != checkpoint_id or active["checkpoint_id"] != checkpoint_id:
+                raise ApprovalError("No matching current approval checkpoint")
+            if active["phase"] != "waiting":
+                raise ApprovalRecoveryRequired("Approval round already claimed; no automatic replay")
+            rows = await (await self._connection.execute(
+                "SELECT call_id,payload_json,decision_json FROM agent_pending_approvals WHERE thread_id=%s",
+                (thread_id,),
+            )).fetchall()
+            payloads = {row["call_id"]: _as_obj(row["payload_json"]) for row in rows}
+            accepted = {row["call_id"]: _as_obj(row["decision_json"]) for row in rows if row["decision_json"] is not None}
+            validated = validate_decisions(payloads,accepted,decisions)
+            for call_id,decision in validated.items():
+                await self._connection.execute(
+                    "UPDATE agent_pending_approvals SET decision_json=%s,decided_at=now() "
+                    "WHERE thread_id=%s AND call_id=%s AND decision_json IS NULL",
+                    (json.dumps(decision,ensure_ascii=False),thread_id,call_id),
+                )
+            outcome = build_resume(payloads,{**accepted,**validated})
+            if not outcome.remaining:
+                await self._connection.execute(
+                    "UPDATE agent_approval_rounds SET phase='claimed' WHERE thread_id=%s AND phase='waiting'",
+                    (thread_id,),
+                )
+        return outcome
 
     async def save_pending_approval(self, thread_id: str, payload: dict[str, Any]) -> None:
         call_id = str(payload.get("call_id") or "")
@@ -352,20 +456,23 @@ class QianzhiAgentStore:
         }
 
     async def record_decisions(self, thread_id: str, decisions: dict[str, dict[str, Any]]) -> None:
-        for call_id, decision in decisions.items():
-            await self._connection.execute(
-                "UPDATE agent_pending_approvals SET decision_json = %s, decided_at = now() "
-                "WHERE thread_id = %s AND call_id = %s AND decision_json IS NULL",
-                (json.dumps(decision, ensure_ascii=False), thread_id, call_id),
-            )
+        raise ApprovalError("Use AgentLoop resume with approval tokens; raw decision recording is disabled")
 
     async def clear_pending_approvals(self, thread_id: str) -> None:
-        await self._connection.execute(
-            "DELETE FROM agent_pending_approvals WHERE thread_id = %s", (thread_id,)
-        )
+        async with self._connection.transaction():
+            await self._approval_latest(thread_id)
+            await self._connection.execute(
+                "DELETE FROM agent_pending_approvals WHERE thread_id=%s", (thread_id,),
+            )
+            await self._connection.execute(
+                "DELETE FROM agent_approval_rounds WHERE thread_id=%s", (thread_id,),
+            )
 
     async def delete_undecided_approvals(self, thread_id: str) -> None:
-        """只清未决挂起（02/FR-1 回退联动）：已决行保留作审批审计，不随回退消失。"""
+        """Legacy cleanup is not a valid way to discard an active strict round."""
+        state = await self.approval_state(thread_id)
+        if state in ("waiting", "claimed"):
+            raise ApprovalRecoveryRequired("Cannot discard pending requests in a strict approval round")
         await self._connection.execute(
             "DELETE FROM agent_pending_approvals WHERE thread_id = %s AND decision_json IS NULL",
             (thread_id,),
@@ -379,6 +486,8 @@ class InMemoryAgentStore:
         self.snapshots: dict[str, list[StoredSnapshot]] = {}
         self.pending: dict[str, dict[str, dict[str, Any]]] = {}
         self.latest_pointer: dict[str, str] = {}
+        self.approval_rounds: dict[str, tuple[str, str]] = {}
+        self.approval_decisions: dict[str, dict[str, dict[str, Any]]] = {}
 
     async def setup(self) -> None:
         return None
@@ -446,6 +555,50 @@ class InMemoryAgentStore:
         self.snapshots.pop(thread_id, None)
         self.pending.pop(thread_id, None)
         self.latest_pointer.pop(thread_id, None)
+        self.approval_rounds.pop(thread_id, None)
+        self.approval_decisions.pop(thread_id, None)
+
+    async def approval_state(self, thread_id: str) -> str | None:
+        row = self.approval_rounds.get(thread_id)
+        if row is not None:
+            return row[1]
+        return "legacy" if self.pending.get(thread_id) else None
+
+    async def save_approval_checkpoint(
+        self, thread_id: str, state: dict[str, Any], *,
+        payloads: list[dict[str, Any]], step: int, expected_checkpoint_id: str | None,
+    ) -> tuple[dict[str, Any], ...]:
+        pending = prepare_pending(payloads)
+        if expected_checkpoint_id is None or self.latest_pointer.get(thread_id) != expected_checkpoint_id:
+            raise ApprovalError("Approval suspension checkpoint is stale")
+        active = self.approval_rounds.get(thread_id)
+        if active is not None and active != (expected_checkpoint_id,"claimed"):
+            raise ApprovalRecoveryRequired("Do not replace an active approval round")
+        if active is None and self.pending.get(thread_id):
+            raise ApprovalRecoveryRequired("Legacy approval rows need explicit host reconciliation")
+        checkpoint_id = await self.save_snapshot(thread_id,state,next_step="tools",step=step)
+        self.pending[thread_id] = pending
+        self.approval_decisions[thread_id] = {}
+        self.approval_rounds[thread_id] = (checkpoint_id,"waiting")
+        return tuple(json.loads(json.dumps(item)) for item in pending.values())
+
+    async def consume_approval_decisions(
+        self, thread_id: str, checkpoint_id: str, decisions: dict[str, dict[str, Any]],
+    ) -> ApprovalResume:
+        row = self.approval_rounds.get(thread_id)
+        if row is None or row[0] != checkpoint_id or self.latest_pointer.get(thread_id) != checkpoint_id:
+            raise ApprovalError("No matching current approval checkpoint")
+        if row[1] != "waiting":
+            raise ApprovalRecoveryRequired("Approval round already claimed; no automatic replay")
+        payloads = self.pending.get(thread_id,{})
+        accepted = self.approval_decisions.get(thread_id,{})
+        validated=validate_decisions(payloads,accepted,decisions)
+        complete={**accepted,**validated}
+        outcome=build_resume(payloads,complete)
+        self.approval_decisions[thread_id]=complete
+        if not outcome.remaining:
+            self.approval_rounds[thread_id]=(checkpoint_id,"claimed")
+        return outcome
 
     async def save_pending_approval(self, thread_id: str, payload: dict[str, Any]) -> None:
         call_id = str(payload.get("call_id") or "")
@@ -454,23 +607,22 @@ class InMemoryAgentStore:
         self.pending.setdefault(thread_id, {})[call_id] = dict(payload)
 
     async def load_pending_approvals(self, thread_id: str) -> dict[str, dict[str, Any]]:
-        return {
-            call_id: dict(payload)
-            for call_id, payload in self.pending.get(thread_id, {}).items()
-            if isinstance(payload, dict) and "decision" not in payload
-        }
+        accepted = self.approval_decisions.get(thread_id, {})
+        return {call_id: json.loads(json.dumps(payload))
+                for call_id,payload in self.pending.get(thread_id,{}).items() if call_id not in accepted}
 
     async def record_decisions(self, thread_id: str, decisions: dict[str, dict[str, Any]]) -> None:
-        pending = self.pending.setdefault(thread_id, {})
-        for call_id, decision in decisions.items():
-            if call_id in pending:
-                pending[call_id] = {**pending[call_id], **decision}
+        raise ApprovalError("Use AgentLoop resume with approval tokens; raw decision recording is disabled")
 
     async def clear_pending_approvals(self, thread_id: str) -> None:
         self.pending.pop(thread_id, None)
+        self.approval_rounds.pop(thread_id, None)
+        self.approval_decisions.pop(thread_id, None)
 
     async def delete_undecided_approvals(self, thread_id: str) -> None:
         """只清未决挂起（02/FR-1 回退联动），已决行保留——与 PG 实现口径一致。"""
+        if thread_id in self.approval_rounds:
+            raise ApprovalRecoveryRequired("Cannot discard pending requests in a strict approval round")
         pending = self.pending.get(thread_id)
         if pending:
             self.pending[thread_id] = {

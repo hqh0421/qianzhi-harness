@@ -1,7 +1,7 @@
 """SQLite (WAL) snapshot & pending-approval store for Qianzhi-Harness.
 
-Drop-in replacement for QianzhiAgentStore / InMemoryAgentStore when running
-locally without PostgreSQL.
+Local durable checkpoint store with atomic approval rounds. PostgreSQL and
+custom stores must implement the strict approval protocol before using HITL.
 """
 
 from __future__ import annotations
@@ -13,6 +13,9 @@ from typing import Any
 
 import aiosqlite
 
+from qianzhi_harness.engine.approvals import (
+    ApprovalError, ApprovalRecoveryRequired, ApprovalResume, build_resume, prepare_pending, validate_decisions,
+)
 from qianzhi_harness.engine.checkpoint import (
     SNAPSHOT_SCHEMA_VERSION,
     StoredSnapshot,
@@ -54,6 +57,11 @@ CREATE TABLE IF NOT EXISTS qz_agent_pending_approvals (
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   decided_at TEXT,
   PRIMARY KEY (thread_id, call_id)
+);
+CREATE TABLE IF NOT EXISTS qz_agent_approval_rounds (
+  thread_id TEXT PRIMARY KEY,
+  checkpoint_id TEXT NOT NULL,
+  phase TEXT NOT NULL CHECK(phase IN ('waiting','claimed'))
 );
 """
 
@@ -183,7 +191,112 @@ class SqliteAgentStore:
             await db.execute("DELETE FROM qz_agent_snapshots WHERE thread_id = ?", (thread_id,))
             await db.execute("DELETE FROM qz_agent_thread_latest WHERE thread_id = ?", (thread_id,))
             await db.execute("DELETE FROM qz_agent_pending_approvals WHERE thread_id = ?", (thread_id,))
+            await db.execute("DELETE FROM qz_agent_approval_rounds WHERE thread_id=?", (thread_id,))
             await db.commit()
+
+    async def approval_state(self, thread_id: str) -> str | None:
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT phase FROM qz_agent_approval_rounds WHERE thread_id=?", (thread_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is not None:
+                return str(row[0])
+            async with db.execute(
+                "SELECT 1 FROM qz_agent_pending_approvals WHERE thread_id=? LIMIT 1", (thread_id,),
+            ) as cur:
+                return "legacy" if await cur.fetchone() else None
+
+    async def save_approval_checkpoint(
+        self, thread_id: str, state: dict[str, Any], *,
+        payloads: list[dict[str, Any]], step: int, expected_checkpoint_id: str | None,
+    ) -> tuple[dict[str, Any], ...]:
+        pending = prepare_pending(payloads)
+        checkpoint_id = uuid.uuid4().hex
+        payload = json.dumps(_state_payload(state), ensure_ascii=False, allow_nan=False)
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("PRAGMA synchronous=FULL")
+            await db.execute("BEGIN IMMEDIATE")
+            async with db.execute(
+                "SELECT checkpoint_id FROM qz_agent_thread_latest WHERE thread_id=?", (thread_id,),
+            ) as cur:
+                latest = await cur.fetchone()
+            if latest is None or latest[0] != expected_checkpoint_id:
+                raise ApprovalError("Approval suspension checkpoint is stale")
+            async with db.execute(
+                "SELECT checkpoint_id,phase FROM qz_agent_approval_rounds WHERE thread_id=?", (thread_id,),
+            ) as cur:
+                active = await cur.fetchone()
+            if active is not None and (active[0] != expected_checkpoint_id or active[1] != "claimed"):
+                raise ApprovalRecoveryRequired("Do not replace an active approval round")
+            if active is None:
+                async with db.execute(
+                    "SELECT 1 FROM qz_agent_pending_approvals WHERE thread_id=? LIMIT 1", (thread_id,),
+                ) as cur:
+                    if await cur.fetchone() is not None:
+                        raise ApprovalRecoveryRequired("Legacy approval rows need explicit host reconciliation")
+            await db.execute(
+                "INSERT INTO qz_agent_snapshots "
+                "(thread_id,checkpoint_id,step,next_step,schema_version,state_json) VALUES(?,?,?,'tools',?,?)",
+                (thread_id,checkpoint_id,step,SNAPSHOT_SCHEMA_VERSION,payload),
+            )
+            await db.execute(
+                "INSERT INTO qz_agent_thread_latest(thread_id,checkpoint_id) VALUES(?,?) "
+                "ON CONFLICT(thread_id) DO UPDATE SET checkpoint_id=excluded.checkpoint_id, updated_at=datetime('now')",
+                (thread_id,checkpoint_id),
+            )
+            await db.execute("DELETE FROM qz_agent_pending_approvals WHERE thread_id=?", (thread_id,))
+            await db.executemany(
+                "INSERT INTO qz_agent_pending_approvals(thread_id,call_id,payload_json) VALUES(?,?,?)",
+                [(thread_id, key, json.dumps(item, ensure_ascii=False)) for key, item in pending.items()],
+            )
+            await db.execute(
+                "INSERT INTO qz_agent_approval_rounds(thread_id,checkpoint_id,phase) VALUES(?,?,'waiting') "
+                "ON CONFLICT(thread_id) DO UPDATE SET checkpoint_id=excluded.checkpoint_id,phase='waiting'",
+                (thread_id,checkpoint_id),
+            )
+            await db.commit()
+        return tuple(pending.values())
+
+    async def consume_approval_decisions(
+        self, thread_id: str, checkpoint_id: str, decisions: dict[str, dict[str, Any]],
+    ) -> ApprovalResume:
+        """Validate the entire batch and claim final replay in one SQLite transaction."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("PRAGMA synchronous=FULL")
+            await db.execute("BEGIN IMMEDIATE")
+            async with db.execute(
+                "SELECT r.checkpoint_id,r.phase,l.checkpoint_id FROM qz_agent_approval_rounds AS r "
+                "JOIN qz_agent_thread_latest AS l ON l.thread_id=r.thread_id WHERE r.thread_id=?",
+                (thread_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None or row[0] != checkpoint_id or row[2] != checkpoint_id:
+                raise ApprovalError("No matching current approval checkpoint")
+            if row[1] != "waiting":
+                raise ApprovalRecoveryRequired("Approval round already claimed; no automatic replay")
+            async with db.execute(
+                "SELECT call_id,payload_json,decision_json FROM qz_agent_pending_approvals WHERE thread_id=?",
+                (thread_id,),
+            ) as cur:
+                rows = await cur.fetchall()
+            payloads = {row[0]: json.loads(row[1]) for row in rows}
+            accepted = {row[0]: json.loads(row[2]) for row in rows if row[2] is not None}
+            validated = validate_decisions(payloads,accepted,decisions)
+            for call_id, decision in validated.items():
+                await db.execute(
+                    "UPDATE qz_agent_pending_approvals SET decision_json=?,decided_at=datetime('now') "
+                    "WHERE thread_id=? AND call_id=? AND decision_json IS NULL",
+                    (json.dumps(decision,ensure_ascii=False),thread_id,call_id),
+                )
+            outcome=build_resume(payloads,{**accepted,**validated})
+            if not outcome.remaining:
+                await db.execute(
+                    "UPDATE qz_agent_approval_rounds SET phase='claimed' WHERE thread_id=? AND phase='waiting'",
+                    (thread_id,),
+                )
+            await db.commit()
+            return outcome
 
     async def save_pending_approval(self, thread_id: str, payload: dict[str, Any]) -> None:
         call_id = str(payload.get("call_id") or "")
@@ -210,16 +323,10 @@ class SqliteAgentStore:
         return {str(r["call_id"]): json.loads(r["payload_json"]) for r in rows}
 
     async def record_decisions(self, thread_id: str, decisions: dict[str, dict[str, Any]]) -> None:
-        async with aiosqlite.connect(self.db_path) as db:
-            for call_id, decision in decisions.items():
-                await db.execute(
-                    "UPDATE qz_agent_pending_approvals SET decision_json=?, decided_at=datetime('now') "
-                    "WHERE thread_id=? AND call_id=? AND decision_json IS NULL",
-                    (json.dumps(decision, ensure_ascii=False), thread_id, call_id),
-                )
-            await db.commit()
+        raise ApprovalError("Use AgentLoop resume with approval tokens; raw decision recording is disabled")
 
     async def clear_pending_approvals(self, thread_id: str) -> None:
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute("DELETE FROM qz_agent_pending_approvals WHERE thread_id = ?", (thread_id,))
+            await db.execute("DELETE FROM qz_agent_approval_rounds WHERE thread_id=?", (thread_id,))
             await db.commit()

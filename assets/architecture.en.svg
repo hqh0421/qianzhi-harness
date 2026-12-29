@@ -79,9 +79,9 @@
 <text x="1218" y="301" font-size="13" font-weight="400" fill="#526071" text-anchor="start">HTTP + SSE model</text>
 <rect x="1190" y="345" width="220" height="109" rx="13" fill="#fff" stroke="#dbe3ea" stroke-width="1.4"/>
 <rect x="1204" y="361" width="5" height="77" rx="2" fill="#0e7490" stroke="#0e7490" stroke-width="1.4"/>
-<text x="1218" y="377" font-size="19" font-weight="700" fill="#0e7490" text-anchor="start">SQLite</text>
-<text x="1218" y="402" font-size="13" font-weight="400" fill="#526071" text-anchor="start">Async checkpoints</text>
-<text x="1218" y="421" font-size="13" font-weight="400" fill="#526071" text-anchor="start">Atomic graph CAS</text>
+<text x="1218" y="377" font-size="19" font-weight="700" fill="#0e7490" text-anchor="start">Persistence</text>
+<text x="1218" y="402" font-size="13" font-weight="400" fill="#526071" text-anchor="start">SQLite + PostgreSQL</text>
+<text x="1218" y="421" font-size="13" font-weight="400" fill="#526071" text-anchor="start">Checkpoints / approvals</text>
 <rect x="1190" y="465" width="220" height="109" rx="13" fill="#fff" stroke="#dbe3ea" stroke-width="1.4"/>
 <rect x="1204" y="481" width="5" height="77" rx="2" fill="#ca8a04" stroke="#ca8a04" stroke-width="1.4"/>
 <text x="1218" y="497" font-size="19" font-weight="700" fill="#ca8a04" text-anchor="start">Python</text>
