@@ -14,6 +14,7 @@ import asyncio
 import contextvars
 from collections.abc import Awaitable, Callable
 
+from qianzhi_harness.dispatch import _mask_dispatch
 from qianzhi_harness.events import EventType, emit_model_delta
 
 DeltaSink = Callable[[str], None | Awaitable[None]]
@@ -56,9 +57,10 @@ async def emit_delta(text: str) -> None:
     sink = current_stream_sink()
     if sink is None or not text:
         return
-    result = sink(text)
-    if hasattr(result, "__await__"):
-        await result
+    with _mask_dispatch():
+        result = sink(text)
+        if hasattr(result, "__await__"):
+            await result
 
 
 async def emit_reasoning_delta(text: str) -> None:
@@ -67,9 +69,10 @@ async def emit_reasoning_delta(text: str) -> None:
     sink = current_reasoning_sink()
     if sink is None or not text:
         return
-    result = sink(text)
-    if hasattr(result, "__await__"):
-        await result
+    with _mask_dispatch():
+        result = sink(text)
+        if hasattr(result, "__await__"):
+            await result
 
 
 _abort_check_var: contextvars.ContextVar[Callable[[], None] | None] = contextvars.ContextVar(
@@ -89,7 +92,10 @@ def check_stream_abort() -> None:
     """Check the active execution's cooperative signal and task cancellation."""
     check = _abort_check_var.get()
     if check is not None:
-        check()
+        # A cooperative host callback is not the provider adapter. Never
+        # inherit its active receipt-reporting scope, even during a retry.
+        with _mask_dispatch():
+            check()
     try:
         task = asyncio.current_task()
     except RuntimeError:  # May be used by a host outside an event loop.

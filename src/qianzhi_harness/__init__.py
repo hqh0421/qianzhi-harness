@@ -2,6 +2,10 @@
 
 from qianzhi_harness.engine.approvals import ApprovalError, ApprovalRecoveryRequired
 from qianzhi_harness.agent import AbortSignal, Agent, AgentBoundaryError, AgentConfig, AgentDelegation, AgentLimits, AgentResult, AgentRun
+from qianzhi_harness.dispatch import (
+    ModelDispatchContext, ModelDispatchDenied, ModelDispatchHookError, ModelDispatchHooks,
+    ModelDispatchOutcome, ModelReceipt, current_model_dispatch, report_model_receipt,
+)
 from qianzhi_harness.events import AgentRunEvent, EventSink, EventType, RunEvent
 from qianzhi_harness.graph import (
     END,
@@ -78,7 +82,7 @@ from qianzhi_harness.profiles import (
 from qianzhi_harness.runtime import BudgetGuardMiddleware, ModelStreamError, OpenAICompatibleChatModel, create_harness_loop
 from qianzhi_harness.sqlite_store import SqliteAgentStore
 
-__version__ = "0.4.0.dev4"
+__version__ = "0.4.0.dev5"
 
 __all__ = [
     "__version__",
@@ -91,6 +95,8 @@ __all__ = [
     "OperationReceipt", "OperationRecoveryRequired", "SqliteExecutionLedger", "bind_operation", "durable_tool",
     "MCPConnectionError", "MCPConnector", "MCPServerConfig",
     "HostContext", "ToolRegistry", "function_tool", "EventSink", "EventType", "RunEvent", "AgentRunEvent", "ModelStreamError",
+    "ModelDispatchContext", "ModelDispatchDenied", "ModelDispatchHookError", "ModelDispatchHooks",
+    "ModelDispatchOutcome", "ModelReceipt", "current_model_dispatch", "report_model_receipt",
     "AIMessage",
     "AgentLoop",
     "BaseMessage",

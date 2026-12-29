@@ -46,6 +46,8 @@ import json
 from copy import deepcopy
 from typing import Any
 
+from qianzhi_harness.dispatch import _mask_dispatch
+
 __all__ = ["message_to_openai", "messages_to_openai", "tool_to_openai"]
 
 #: langchain 消息类型 → provider 角色。``AIMessageChunk`` 不会进城，但补上映射
@@ -62,11 +64,13 @@ _ROLE_BY_TYPE = {
 _STRIP_KEYS = ("title",)
 
 
+@_mask_dispatch()
 def messages_to_openai(messages) -> list[dict]:
     """把一次请求的会话消息序列化成 provider 的 ``messages`` 数组。"""
     return [message_to_openai(message) for message in messages]
 
 
+@_mask_dispatch()
 def message_to_openai(message) -> dict:
     """单条消息 → provider 报文。接受 OpenAI 形状的 dict 与内核消息对象两种输入。"""
     if isinstance(message, dict):
@@ -120,6 +124,7 @@ def _content(value) -> Any:
     return json.dumps(value, ensure_ascii=False)
 
 
+@_mask_dispatch()
 def tool_to_openai(tool) -> dict:
     """工具 → provider 的 ``tools[]`` 定义。
 

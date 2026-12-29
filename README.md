@@ -4,7 +4,7 @@
 
 > **An embeddable Python agent runtime and harness SDK.**
 
-`v0.4.0.dev4` · Development candidate · Python 3.11+ · [Apache-2.0](LICENSE)
+`v0.4.0.dev5` · Development candidate · Python 3.11+ · [Apache-2.0](LICENSE)
 
 qianzhi-harness extracts the execution core from the [Qianzhi](https://github.com/hqh0421/qianzhi) AgentOS platform. Designed for lightweight, ordered, in-process execution. Its core depends on pydantic, httpx and aiosqlite, plus the typing-extensions backport on Python 3.11. Build agents with explicit orchestration and recovery primitives against Ollama, OpenAI-compatible endpoints or a custom model adapter without deploying PostgreSQL, Redis or a heavyweight orchestration service.
 
@@ -256,6 +256,49 @@ Both regular JSON and native SSE calls honor the policy, including after `bind_t
 The default `retry_policy="legacy"` is retained for compatibility: non-streaming calls may retry read/write timeouts and HTTP 408/409/429/500/502/503/504; native SSE may retry connection failures and explicit 429 responses. **Legacy retries may repeat already-dispatched work and incur additional charges.**
 
 Safe mode disables HTTPX redirect following and client authentication challenge flows for these requests, preserving explicit API-key/header authentication. Use a trusted client/transport that reports failure phases faithfully; custom transports, hooks, proxies and gateways may otherwise hide dispatch or perform their own replays. See [HTTPX exception classes](https://www.python-httpx.org/exceptions/) and [timeouts](https://www.python-httpx.org/advanced/timeouts/). This is an SDK retry policy, not a supplier receipt, settlement guarantee or exactly-once contract. HTTP status and stream error metadata describe protocol observations, not proof that no charge occurred. Hosts own admission, usage reconciliation and any contract-authorized retry outside the SDK.
+
+## Trusted host model dispatch (development candidate)
+
+A run may explicitly install required host admission and terminal hooks on the existing logical model-call boundary; there is no second execution loop or implied billing engine.
+
+```python
+from qianzhi_harness import ModelDispatchHooks
+
+# host_admit and host_terminal are your trusted application's callbacks.
+# host_admit(context) must return exactly True to admit this logical call.
+# host_terminal(outcome) records/reconciles the observed outcome and returns None.
+hooks = ModelDispatchHooks(authorize=host_admit, terminal=host_terminal)
+result = await agent.run("Use approved tools", dispatch_hooks=hooks)
+# Also supported on new_run(...), AgentRun.run(...), AgentLoop.ainvoke(...)
+# and AgentLoop.astream_events(...).
+```
+
+`ModelDispatchContext` contains opaque `run_id`, `invocation_id`, `parent_invocation_id`, `depth` and `dispatch_id`; the latter matches the model event's node ID. A composed Agent shares its root run ID and explicit host hooks with its delegated invocations, but each logical dispatch has a different ID. Independent runs and child scopes are isolated. A low-level loop invocation receives its own root ID, independent of its thread label or checkpoint. These IDs correlate an execution; they are not authenticated tenant or business-operation identity and do not survive/recover a process as idempotency keys.
+
+A trusted provider adapter can call `current_model_dispatch()` during its own model invocation and correlate each physical transport attempt in its host-defined storage. It may explicitly call:
+
+```python
+from qianzhi_harness import ModelReceipt, current_model_dispatch, report_model_receipt
+
+context = current_model_dispatch()
+# Inside the adapter's actual physical-attempt handling, using real observations:
+if context is not None:
+    report_model_receipt(context, ModelReceipt(
+        attempt_id=host_attempt_id,
+        provider_receipt_id=observed_provider_receipt_id,  # None if not observed
+        usage=observed_usage,  # bounded integer mapping, or None for unknown
+    ))
+```
+
+The adapter must assign one host attempt ID per physical attempt it actually knows about, not per logical call. A host-generated ID is **not** a supplier receipt. The SDK does not count hidden transport retries, infer receipts from `AIMessage`, tool output or generated text, or assume token/cost zero. The native model's usage metadata is not automatically promoted to a receipt. Report only opaque, non-sensitive IDs and actual provider quantities in agreed units; the host owns their verification, not the SDK. Passing the exact active context is required; copied, foreign or closed scopes are rejected. Identical repeat reports for one attempt are idempotent; conflicting or excessive reports stop result release. The snapshot is limited to 128 reports and up to 32 non-negative integer fields per report. SDK observation/stream sinks, cooperative abort callbacks and tool/schema serialization or execution callbacks cannot report via the adapter's dynamic receipt scope. Only trusted provider-adapter instrumentation may explicitly report its observed physical-attempt metadata; this is a Python execution-scope boundary, not an OS or hostile in-process code sandbox.
+
+After admission starts, the terminal hook receives one best-effort delivery attempt per logical dispatch, with its immutable context, explicit receipt reports (or `None` when absent), and status:
+
+- `not_dispatched`: host denied admission, admission failed, or cancellation occurred before entering adapter code.
+- `returned`: the adapter returned, not evidence of billing success or business validation.
+- `failed_unknown` / `cancelled_unknown`: adapter entered, upstream effect or cost may be unknown.
+
+These hooks guard actual model dispatches, not admission to the overall run or evidence of business completion. Trusted low-level middleware can short-circuit to a synthetic final message without dispatching a provider; model hooks are then not called. Under strict tool-batch mode, synthetic tool calls without an original model binding remain refused. The host must independently authorize overall runs. Only literal `True` admits when an authorization callback is configured; a configured terminal callback must return `None`. Policy callback exceptions and cancellation stop the run, unlike isolated telemetry observer failures. A failed terminal hook after adapter entry does not replay the model or execute its subsequent tools. Delivery may itself be interrupted by a second cancellation or process loss; this API is not a durable ledger or exactly-once contract. Hosts must persist admission before consequential dispatch, reconcile unknown results, and prevent manual resume or external retry from bypassing unresolved admissions. Raw prompts, tool payloads and exception text are not passed to these hooks. Model factories/bind_tools should not perform provider I/O, and any trusted custom middleware/adapter that issues or retries requests outside this boundary remains a host responsibility.
 
 ## Repository layout
 

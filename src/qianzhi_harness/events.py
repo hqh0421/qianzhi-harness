@@ -15,6 +15,8 @@ from inspect import isawaitable
 from time import monotonic_ns
 from uuid import uuid4
 
+from qianzhi_harness.dispatch import _mask_dispatch
+
 
 class EventType(StrEnum):
     RUN_START = "run.start"
@@ -81,9 +83,10 @@ class _Emitter:
                 event = AgentRunEvent(kind, self._run_id, self._sequence, monotonic_ns(), node_id, count,
                                       invocation_id=invocation_id, parent_invocation_id=parent_invocation_id, depth=depth)
             try:
-                result = self._sink(event)
-                if isawaitable(result):
-                    await result
+                with _mask_dispatch():
+                    result = self._sink(event)
+                    if isawaitable(result):
+                        await result
             except asyncio.CancelledError:
                 # An observer can itself await a cancelled future or raise
                 # CancelledError. Isolate that failure unless this execution
@@ -105,8 +108,8 @@ _emitter: contextvars.ContextVar[_Emitter | None] = contextvars.ContextVar("qz_r
 _model_node: contextvars.ContextVar[str | None] = contextvars.ContextVar("qz_model_node", default=None)
 
 
-def start_observing(sink: EventSink | None):
-    emitter = _Emitter(sink) if sink is not None else None
+def start_observing(sink: EventSink | None, *, run_id: str | None = None):
+    emitter = _Emitter(sink, run_id=run_id) if sink is not None else None
     return emitter, _emitter.set(emitter), _model_node.set(None)
 
 
