@@ -2,29 +2,29 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-> **A thin, embeddable Python Agent Harness (v0.2.0 · Apache-2.0 · Python 3.12+).**
+> **An embeddable Python agent runtime and harness SDK.**
 
-qianzhi-harness extracts the execution core from the [Qianzhi](https://github.com/hqh0421/qianzhi) AgentOS platform. Designed for lightweight, deterministic, in-process integration, its core depends only on pydantic, httpx and aiosqlite. Build controlled, recoverable agents against Ollama, OpenAI-compatible endpoints or a custom model adapter without deploying PostgreSQL, Redis or a heavyweight orchestration service.
+`v0.2.0` · Beta · Python 3.12+ · [Apache-2.0](LICENSE)
+
+qianzhi-harness extracts the execution core from the [Qianzhi](https://github.com/hqh0421/qianzhi) AgentOS platform. Designed for lightweight, ordered, in-process execution. Its core depends only on pydantic, httpx and aiosqlite. Build agents with explicit orchestration and recovery primitives against Ollama, OpenAI-compatible endpoints or a custom model adapter without deploying PostgreSQL, Redis or a heavyweight orchestration service.
 
 ---
 
 ## Core features
 
 - **Minimal footprint:** a linear execution loop and minimal dependencies (pydantic, httpx, aiosqlite), easy to understand, adapt and embed in Python applications.
-- **Five-layer deterministic Harness pipeline:** middleware is assembled in a fixed order: repair → structure → context → summarization → memory. Built-in support includes dangling tool-call repair, deterministic head/tail truncation of long outputs, CJK-aware token estimation and boundary-safe compression.
-- **Models with varying capabilities and three profiles (profiles.py):** guarded / balanced / autonomous. The lower-capability or local model profile supports soft tool-argument errors and repair, a tool-count cap (ToolBudgetCapMiddleware), and more structural repair attempts.
+- **Ordered harness stack:** hooks and middleware are assembled in five registered layers: repair → structure → context → summarization → memory. The memory layer is an extension point; the default context hook accepts host-supplied memory and skills. Built-in support includes dangling tool-call repair, deterministic head/tail truncation of long outputs, CJK-aware token estimation and boundary-safe compression.
+- **Models with varying capabilities and three profiles (profiles.py):** guarded / balanced / autonomous. The guarded profile limits visible tools to five by default and allows more structured-output repair attempts; balanced retains soft tool errors without that cap.
 - **Embedded SQLite checkpoints and time travel:** SqliteAgentStore (asynchronous WAL mode) supports snapshots, suspension for human approval (HITL), replay and restoration.
-- **Four standard execution patterns:** run_react, run_plan_and_execute, run_structured_step and run_verify_refine on a shared core.
+- **Four execution patterns:** `run_react`, `run_plan_and_execute`, and `run_structured_step` use the loop; `run_verify_refine` separately orchestrates caller-provided generation and verification callbacks.
 
-The Harness supplies execution and recovery primitives; host applications remain responsible for authorization, tool-side effects, model configuration, and validation of their end-to-end workflows. A checkpoint is not a guarantee of exactly-once external side effects after a crash.
+The Harness supplies execution and recovery primitives. It does not provide a server, tenant isolation, a tool sandbox, or exactly-once external side effects. The host application owns authorization, tool-side effects, model configuration, credential storage, idempotency and end-to-end validation. The supplied adapter calls the non-streaming OpenAI-compatible chat-completions endpoint; tool support depends on the selected model. Model outputs are not guaranteed deterministic.
 
 ---
 
 ## Architecture
 
-<p align="center">
-  <img src="assets/architecture.en.svg" alt="Qianzhi-Harness architecture diagram" width="100%" />
-</p>
+![Qianzhi-Harness architecture diagram](assets/architecture.en.svg)
 
 ---
 
@@ -34,7 +34,7 @@ The Harness supplies execution and recovery primitives; host applications remain
 | :--- | :--- |
 | engine/ | Lightweight linear execution core: AgentLoop, build_agent_loop, wire.py (cache-friendly messages), messages.py, ChatModelBase, HostTool, HarnessHook / HookPatch, Middleware, SuspendApproval / request_approval, InMemoryAgentStore |
 | harness/ | Five-layer deterministic assembly: HarnessStack, LAYER_ORDER, build_harness_stack, describe_stack, PatchToolCallsMiddleware, ContextMiddleware, SummarizationMiddleware, tiered step budgets and stall detection |
-| runtime.py | Ready-to-use runtime: OpenAICompatibleChatModel (httpx.AsyncClient, backoff retries for 408/409/429/5xx), BudgetGuardMiddleware (soft-limit finishing hint, repetition/oscillation breaker), create_harness_loop |
+| runtime.py | Ready-to-use runtime: OpenAICompatibleChatModel (httpx.AsyncClient, bounded backoff for selected network failures and HTTP 408/409/429/500/502/503/504), BudgetGuardMiddleware (soft-limit finishing hint, repetition/oscillation breaker), create_harness_loop |
 | sqlite_store.py | SqliteAgentStore: asynchronous SQLite (WAL) snapshots, approval suspension and time-travel storage |
 | profiles.py | Three model profiles: ConstraintProfile, ProfileConfig, ToolBudgetCapMiddleware, infer_profile_from_model, resolve_profile |
 | guardrails.py | GuardrailMiddleware, GuardrailVerdict, TripwireTriggered (raise and abort_message short-circuit modes) |
@@ -48,12 +48,12 @@ Requires **Python 3.12+**.
 
 ```powershell
 # Install from GitHub
-pip install git+https://github.com/hqh0421/qianzhi-harness.git
+python -m pip install git+https://github.com/hqh0421/qianzhi-harness.git
 
 # Or clone and install in editable mode
 git clone https://github.com/hqh0421/qianzhi-harness.git
 cd qianzhi-harness
-pip install -e ".[dev]"
+python -m pip install -e ".[dev]"
 ```
 
 ---
@@ -62,7 +62,7 @@ pip install -e ".[dev]"
 
 ### 1. Minimal ReAct Agent (Ollama / OpenAI-compatible endpoints)
 
-Start Ollama and ensure the selected model is available before running.
+Start Ollama and ensure the selected model is available before running, or supply your own compatible endpoint, model ID and credentials. Use environment variables or a secret store for remote API keys.
 
 ```python
 import asyncio
@@ -120,7 +120,7 @@ async def run_probe(args: dict[str, Any], scope: Any) -> str:
 
 def block_oversized_probe(tool_name: str, args: dict[str, Any]) -> GuardrailVerdict:
     if tool_name == "probe" and args.get("count", 0) > 5:
-        return GuardrailVerdict(allow=False, reason="count exceeds sandbox limit")
+        return GuardrailVerdict(allow=False, reason="count exceeds application limit")
     return GuardrailVerdict(allow=True)
 
 
@@ -154,6 +154,7 @@ class ReviewVerdict(BaseModel):
 ### 4. Plan-and-Execute and Verify-Refine
 
 ```python
+import asyncio
 from qianzhi_harness import VerifyVerdict, run_plan_and_execute, run_verify_refine
 
 # Plan-driven execution (balanced/guarded profiles insert RequiredPlanMiddleware)
@@ -168,7 +169,8 @@ def verifier(candidate: str) -> VerifyVerdict:
         return VerifyVerdict(ok=True, feedback="apply check passed")
     return VerifyVerdict(ok=False, feedback="missing hunk header")
 
-# result = await run_verify_refine(generator=generator, verifier=verifier, max_rounds=3)
+result = asyncio.run(run_verify_refine(generator=generator, verifier=verifier, max_rounds=3))
+print(result.ok, result.output)
 ```
 
 ---
@@ -201,7 +203,7 @@ qianzhi-harness/
 
 ```powershell
 # Run unit tests
-pytest -v
+python -m pytest -v
 
 # Check code style (if ruff is available)
 ruff check src tests
@@ -209,10 +211,14 @@ ruff check src tests
 
 ---
 
+## Support and contribution
+
+For bug reports or proposals, open a [GitHub issue](https://github.com/hqh0421/qianzhi-harness/issues) with a minimal reproduction, Python version and SDK version. Remove credentials and private inputs before sharing logs.
+
 ## Related projects
 
-- [Qianzhi AgentOS platform](https://github.com/hqh0421/qianzhi): self-hosted AgentOS platform with workspace isolation, RBAC, RAG/OCR, code sandboxes, RPA and visual workflows. The platform license is tracked separately from this SDK.
+- [Qianzhi AgentOS platform](https://github.com/hqh0421/qianzhi): self-hosted AgentOS platform with workspace isolation, RBAC, RAG/OCR, code sandboxes, RPA and visual workflows. The platform has a separate license and is not required to use this SDK.
 
 ## License
 
-This SDK is distributed under the [Apache License 2.0](LICENSE). You may use, modify, distribute and integrate qianzhi-harness in commercial applications subject to the license terms.
+This independent SDK is distributed under the [Apache License 2.0](LICENSE) (SPDX: `Apache-2.0`). You may use, modify, distribute and integrate it in commercial applications subject to its license terms. The separate Qianzhi AgentOS platform is licensed under AGPL-3.0-only with separate commercial licensing; this SDK license does not relicense the platform or grant rights outside this repository. See the respective repository licenses.
