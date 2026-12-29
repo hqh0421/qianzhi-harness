@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,8 @@ name = "qianzhi-harness"
 version = "0.3.0.dev0"
 description = "A thin, deterministic embedded Python Agent Runtime & Harness SDK"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 authors = [
   { name = "Qianzhi Contributors" },
@@ -16,7 +17,6 @@ keywords = ["agent", "ai-agent", "llm", "agent-harness", "runtime", "qianzhi"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: Apache Software License",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",

@@ -61,10 +61,14 @@ def test_tool_schema_keeps_title_arguments_but_strips_schema_titles() -> None:
     assert params["required"] == ["title", "book"]
     assert "title" not in params
     assert params["properties"]["title"] == {"type": "string"}
+    # v0.3 closes named object schemas while preserving the contributor's
+    # regression: title remains an argument name, not schema metadata.
+    assert params["additionalProperties"] is False
     assert params["properties"]["book"] == {
         "type": "object",
         "properties": {"title": {"type": "string"}},
         "required": ["title"],
+        "additionalProperties": False,
     }
 
 

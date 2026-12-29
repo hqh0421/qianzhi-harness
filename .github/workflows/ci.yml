@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  OTEL_INSTRUMENTATION_A2A_SDK_ENABLED: "false"
+
 concurrency:
   group: sdk-checks-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true

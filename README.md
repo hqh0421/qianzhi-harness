@@ -4,7 +4,7 @@
 
 > **An embeddable Python agent runtime and harness SDK.**
 
-`v0.2.0` · Beta · Python 3.12+ · [Apache-2.0](LICENSE)
+`v0.3.0.dev0` · Development candidate · Python 3.12+ · [Apache-2.0](LICENSE)
 
 qianzhi-harness extracts the execution core from the [Qianzhi](https://github.com/hqh0421/qianzhi) AgentOS platform. Designed for lightweight, ordered, in-process execution. Its core depends only on pydantic, httpx and aiosqlite. Build agents with explicit orchestration and recovery primitives against Ollama, OpenAI-compatible endpoints or a custom model adapter without deploying PostgreSQL, Redis or a heavyweight orchestration service.
 
@@ -18,7 +18,12 @@ qianzhi-harness extracts the execution core from the [Qianzhi](https://github.co
 - **Embedded SQLite checkpoints and time travel:** SqliteAgentStore (asynchronous WAL mode) supports snapshots, suspension for human approval (HITL), replay and restoration.
 - **Four execution patterns:** `run_react`, `run_plan_and_execute`, and `run_structured_step` use the loop; `run_verify_refine` separately orchestrates caller-provided generation and verification callbacks.
 
-The Harness supplies execution and recovery primitives. It does not provide a server, tenant isolation, a tool sandbox, or exactly-once external side effects. The host application owns authorization, tool-side effects, model configuration, credential storage, idempotency and end-to-end validation. The supplied adapter calls the non-streaming OpenAI-compatible chat-completions endpoint; tool support depends on the selected model. Model outputs are not guaranteed deterministic.
+- **High-code Agent composition:** explicit Agent configuration and bounded, sequential delegation with isolated child context and host-granted tool capabilities.
+- **State graph and recovery:** explicit nodes, conditional routing and SQLite checkpoints. A node whose result is unknown after dispatch is not automatically replayed.
+- **Unified toolkit and event stream:** normalized tool arguments, explicit registration and host policies; optional OpenAI-compatible SSE model streaming, tool-fragment aggregation and content-free lifecycle events.
+- **Official protocol integrations:** optional [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) (stdio / Streamable HTTP) and [A2A Python SDK](https://github.com/a2aproject/a2a-python) (A2A 1.0 unary JSON-RPC, cards/tasks/artifacts and local integration server).
+
+The SDK supplies execution and recovery primitives, not an enterprise service, tenant isolation, a tool sandbox, guaranteed exactly-once side effects or a production A2A server. The host owns authentication, authorization, budgets, credentials, resource access, idempotency and end-to-end validation. Tool support depends on the selected model; model outputs are not guaranteed deterministic. A2A local server is single-process and loopback-only; persistent tasks, protocol streaming/push and remote attachments are not implemented. Explicitly configure the official SDK's telemetry policy before import when a host installs an OpenTelemetry exporter (for example, set `OTEL_INSTRUMENTATION_A2A_SDK_ENABLED=false` to disable its legacy tracing). The Harness does not start an external exporter.
 
 ---
 
@@ -38,6 +43,9 @@ The Harness supplies execution and recovery primitives. It does not provide a se
 | sqlite_store.py | SqliteAgentStore: asynchronous SQLite (WAL) snapshots, approval suspension and time-travel storage |
 | profiles.py | Three model profiles: ConstraintProfile, ProfileConfig, ToolBudgetCapMiddleware, infer_profile_from_model, resolve_profile |
 | guardrails.py | GuardrailMiddleware, GuardrailVerdict, TripwireTriggered (raise and abort_message short-circuit modes) |
+| `agent.py`, `graph.py` | Agent composition, bounded explicit state graphs, local checkpointing |
+| `toolkit.py`, `events.py` | Function adapters, validation, registry and opt-in lifecycle events |
+| `mcp.py`, `a2a.py` | Optional official MCP and A2A protocol adapters |
 | patterns.py | Four standard patterns: run_react, run_plan_and_execute (RequiredPlanMiddleware / DeferredToolMiddleware), run_structured_step (OutputSchemaMiddleware / extract_structured_output), run_verify_refine (VerifyVerdict / VerifyRefineResult) |
 
 ---
@@ -54,9 +62,26 @@ python -m pip install git+https://github.com/hqh0421/qianzhi-harness.git
 git clone https://github.com/hqh0421/qianzhi-harness.git
 cd qianzhi-harness
 python -m pip install -e ".[dev]"
+
+# Optional official protocol integrations
+python -m pip install ".[mcp]"
+python -m pip install ".[a2a]"
+python -m pip install ".[all]"
 ```
 
 ---
+
+## Run standalone examples
+
+From the candidate checkout, after installation:
+
+```bash
+python examples/quickstart.py        # synthetic model + Python tool + SQLite
+python examples/mcp_connect.py       # requires [mcp]; real local stdio
+python examples/a2a_loopback.py      # requires [a2a]; real local A2A 1.0
+```
+
+These examples require no external provider or credential. They verify runtime/protocol behavior using synthetic inputs. They do not evaluate real-model reasoning or production-scale reliability.
 
 ## Quick start
 
@@ -81,6 +106,7 @@ async def main() -> None:
         base_url="http://127.0.0.1:11434/v1",
         model="qwen2.5-coder:14b",
         api_key="ollama",
+        trust_env=False,
     )
 
     state = await run_react(

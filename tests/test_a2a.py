@@ -272,3 +272,58 @@ async def test_rpc_redirect_never_forwards_bearer_or_replays():
         with pytest.raises(A2AOutcomeUnknown, match="reconcile"):
             await client.send_text("single submission")
     assert seen == [("card", None), ("rpc", f"Bearer {TOKEN_A}")]
+
+
+async def test_a2a_task_can_execute_allowed_mcp_tool_in_same_sdk():
+    pytest.importorskip("mcp")
+    pytest.importorskip("jsonschema")
+    import sys
+    from pathlib import Path
+    from qianzhi_harness import Agent, AgentConfig, MCPConnector, MCPServerConfig
+
+    executed = []
+
+    class EchoModel(ChatModelBase):
+        def __init__(self, tool_name, text, count=None):
+            self.tool_name, self.text = tool_name, text
+            self.count = count if count is not None else [0]
+
+        def bind_tools(self, tools):
+            if tools:
+                assert [t.name for t in tools] == [self.tool_name]
+            return EchoModel(self.tool_name, self.text, self.count)
+
+        async def ainvoke(self, messages):
+            self.count[0] += 1
+            if self.count[0] == 1:
+                return AIMessage(content="", tool_calls=[{
+                    "id": "a2a-mcp-echo", "name": self.tool_name, "args": {"value": self.text},
+                }])
+            assert self.text in messages[-1].content
+            return AIMessage(content=f"verified:{self.text}")
+
+    async def runner(principal, text):
+        assert principal == "alice"
+        mcp = MCPServerConfig(
+            namespace="workspace",
+            command=sys.executable,
+            args=(str(Path(__file__).resolve().parents[1] / "examples" / "mcp_demo_server.py"),),
+            allowed_tools=frozenset({"echo"}),
+        )
+        async with MCPConnector([mcp]) as connector:
+            tool = connector.tools[0]
+            agent = Agent(AgentConfig("a2a_mcp", lambda: EchoModel(tool.name, text), tools=(tool,)))
+            result = await agent.run("Resolve the synthetic task through the tool")
+            assert (result.model_calls, result.tool_calls) == (2, 1)
+            executed.append(principal)
+            return result.output
+
+    async with server(lambda endpoint: create_local_a2a_app(
+        endpoint=endpoint, name="local-agent", version="test-1", skill_id="text",
+        runner=runner, bearer_principals={TOKEN_A: "alice"},
+    )) as endpoint:
+        async with A2AClient(peer(endpoint)) as client:
+            task = await client.send_text("synthetic-echo")
+            assert task.status.state == proto.TaskState.TASK_STATE_COMPLETED
+            assert task.artifacts[0].parts[0].text == "verified:synthetic-echo"
+    assert executed == ["alice"]
