@@ -78,7 +78,7 @@ from qianzhi_harness.profiles import (
 from qianzhi_harness.runtime import BudgetGuardMiddleware, ModelStreamError, OpenAICompatibleChatModel, create_harness_loop
 from qianzhi_harness.sqlite_store import SqliteAgentStore
 
-__version__ = "0.4.0.dev3"
+__version__ = "0.4.0.dev4"
 
 __all__ = [
     "__version__",
