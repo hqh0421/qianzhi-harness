@@ -4,7 +4,7 @@
 
 > **An embeddable Python agent runtime and harness SDK.**
 
-`v0.4.0.dev2` · Development candidate · Python 3.11+ · [Apache-2.0](LICENSE)
+`v0.4.0.dev3` · Development candidate · Python 3.11+ · [Apache-2.0](LICENSE)
 
 qianzhi-harness extracts the execution core from the [Qianzhi](https://github.com/hqh0421/qianzhi) AgentOS platform. Designed for lightweight, ordered, in-process execution. Its core depends on pydantic, httpx and aiosqlite, plus the typing-extensions backport on Python 3.11. Build agents with explicit orchestration and recovery primitives against Ollama, OpenAI-compatible endpoints or a custom model adapter without deploying PostgreSQL, Redis or a heavyweight orchestration service.
 
@@ -210,6 +210,33 @@ print(result.ok, result.output)
 ```
 
 ---
+
+## Observing and cancelling composed Agents
+
+The development candidate adds explicit metadata-only observation to the existing `Agent.run` and `Agent.new_run` entry points:
+
+```python
+import asyncio
+
+class Abort:
+    cancelled = False
+
+    def check(self):
+        if self.cancelled:
+            raise asyncio.CancelledError()
+
+abort = Abort()
+events = []
+result = await agent.run("Research with approved tools", event_sink=events.append, abort_signal=abort)
+# Alternatively: run = agent.new_run(event_sink=events.append, abort_signal=abort)
+# result = await run.run("Research with approved tools")
+```
+
+`AgentRunEvent` extends the core `RunEvent` with opaque `invocation_id`, `parent_invocation_id` and `depth`. Events share the root `AgentResult.run_id` and one increasing sequence, even for child invocations. The original core `RunEvent` envelope and `AgentResult` remain unchanged. Lifecycle and optional delta character counts expose no names, prompts, arguments, text, results or credentials. Ambient text/reasoning sinks are not forwarded. Only explicitly supplied observers receive events; observer errors disable that observer across the composition.
+
+Set a host-owned cooperative signal (synchronous `check()` raises `asyncio.CancelledError`) or cancel the awaiting asyncio task. The engine checks before dispatch, including after observer callbacks and argument validation, at model retry boundaries and before completion. Already-started blocking host callbacks may finish; cancellation does not undo external effects or guarantee transport interruption. No automatic replay or legacy fallback is introduced. The high-level Agent still uses local in-memory checkpoints; composed durable restart/resume and raw text SSE are separate future work. A host that has caught an earlier task cancellation must explicitly clear that cancellation (`Task.uncancel()` when appropriate) or start a new task before starting another Agent run; an outstanding cancellation count is treated conservatively.
+
+For hosts that require all-or-none pre-dispatch validation of a model's tool batch, see [strict tool batches](docs/strict-tool-batches.md). This opt-in does not provide a distributed transaction or replace host authorization.
 
 ## Repository layout
 

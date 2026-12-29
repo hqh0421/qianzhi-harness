@@ -165,6 +165,8 @@ class Middleware:
 def build_model_chain(
     middleware: Sequence[Middleware],
     terminal: Callable[[LoopRequest], Awaitable[Any]],
+    *,
+    restrict_tools: bool = False,
 ) -> Callable[[LoopRequest], Awaitable[Any]]:
     """把中间件按「列表首 = 最外层」组合成一个模型调用链。
 
@@ -173,16 +175,28 @@ def build_model_chain(
     """
     handler = terminal
     for item in reversed(tuple(middleware)):
-        handler = _bind(item, handler)
+        handler = _bind(item, handler, restrict_tools=restrict_tools)
     return handler
 
 
 def _bind(
     item: Middleware,
     inner: Callable[[LoopRequest], Awaitable[Any]],
+    *,
+    restrict_tools: bool = False,
 ) -> Callable[[LoopRequest], Awaitable[Any]]:
     async def call(request: LoopRequest) -> Any:
-        return await item.awrap_model_call(request, inner)
+        if not restrict_tools:
+            return await item.awrap_model_call(request, inner)
+
+        async def narrowed(next_request: LoopRequest) -> Any:
+            allowed = {id(tool) for tool in request.tools}
+            supplied = [id(tool) for tool in next_request.tools]
+            if len(supplied) != len(set(supplied)) or not set(supplied) <= allowed:
+                raise ValueError("Strict tool scope cannot expand or duplicate within middleware")
+            return await inner(next_request)
+
+        return await item.awrap_model_call(request, narrowed)
 
     return call
 

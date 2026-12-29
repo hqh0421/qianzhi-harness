@@ -19,6 +19,7 @@ from pydantic import BaseModel
 
 from qianzhi_harness.engine.messages import ToolMessage
 from qianzhi_harness.engine.middleware import ToolScope
+from qianzhi_harness.engine.streaming import check_stream_abort
 from qianzhi_harness.engine.tools import HostTool
 
 __all__ = ["HostContext", "ToolRegistry", "function_tool"]
@@ -48,6 +49,26 @@ class HostContext:
 Policy = Callable[[Mapping[str, Any], ToolScope, HostContext], bool | Awaitable[bool]]
 
 
+def _checked_sync_call(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    # asyncio.to_thread copies contextvars, so the host's cooperative signal
+    # can be checked at actual worker entry even if the executor was queued.
+    # Once the sync callable starts it still cannot be forcibly stopped.
+    check_stream_abort()
+    return function(*args, **kwargs)
+
+
+async def _await_checked(value: Any) -> Any:
+    # Callable objects can return a coroutine even when inspect does not
+    # identify them as async. Close an unstarted coroutine on cancellation.
+    try:
+        check_stream_abort()
+    except BaseException:
+        if inspect.iscoroutine(value):
+            value.close()
+        raise
+    return await value
+
+
 async def _policy_allows(
     policy: Policy,
     args: dict[str, Any],
@@ -57,13 +78,15 @@ async def _policy_allows(
     # A policy may intentionally request approval using the existing SDK
     # suspend primitive. Don't erase that control-flow signal; any other
     # exception propagates without running the handler.
+    check_stream_abort()
     policy_args = MappingProxyType(deepcopy(args))
     if inspect.iscoroutinefunction(policy):
         result = await policy(policy_args, scope, context)
     else:
-        result = await asyncio.to_thread(policy, policy_args, scope, context)
+        result = await asyncio.to_thread(_checked_sync_call, policy, policy_args, scope, context)
         if inspect.isawaitable(result):
-            result = await result
+            result = await _await_checked(result)
+    check_stream_abort()
     return result is True
 
 
@@ -152,11 +175,12 @@ def function_tool(
             kwargs[_SCOPE_PARAM] = scope
         if pass_context:
             kwargs[_CONTEXT_PARAM] = host_context
+        check_stream_abort()
         if inspect.iscoroutinefunction(function):
             return await function(**kwargs)
-        result = await asyncio.to_thread(function, **kwargs)
+        result = await asyncio.to_thread(_checked_sync_call, function, **kwargs)
         if inspect.isawaitable(result):
-            return await result
+            return await _await_checked(result)
         return result
 
     return HostTool(

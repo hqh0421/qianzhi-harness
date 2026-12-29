@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 
 from qianzhi_harness.engine.messages import ToolMessage
 from qianzhi_harness.engine.middleware import ToolScope
+from qianzhi_harness.engine.streaming import check_stream_abort
 from qianzhi_harness.engine.tools import HostTool
 
 __all__ = ["MCPConnectionError", "MCPConnector", "MCPServerConfig"]
@@ -412,6 +413,9 @@ class MCPConnector:
             except Exception:  # noqa: BLE001 - invalid/unsupported remote schema
                 return error(scope, "MCP arguments do not match the registered input schema")
             async with conn.lock:
+                # Waiting for a previous call can outlive the host's
+                # authorization to continue. Check before recording dispatch.
+                check_stream_abort()
                 if not self._active or conn.quarantined:
                     return error(scope, "MCP server is unavailable; host review required before reconnecting")
                 if not scope.tool_call_id or scope.tool_call_id in conn.seen:

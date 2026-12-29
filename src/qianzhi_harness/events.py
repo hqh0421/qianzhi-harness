@@ -45,30 +45,56 @@ class RunEvent:
     character_count: int | None = None
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AgentRunEvent(RunEvent):
+    """Composed invocation coordinates without changing core RunEvent shape."""
+
+    invocation_id: str
+    parent_invocation_id: str | None
+    depth: int
+
+
 EventSink = Callable[[RunEvent], None | Awaitable[None]]
 
 
 class _Emitter:
-    def __init__(self, sink: EventSink) -> None:
+    def __init__(self, sink: EventSink, *, run_id: str | None = None) -> None:
         self._sink: EventSink | None = sink
         self._lock = asyncio.Lock()
         self._sequence = 0
-        self._run_id = uuid4().hex
+        self._run_id = run_id if run_id is not None else uuid4().hex
 
-    async def emit(self, kind: EventType, *, node_id: str | None = None, count: int | None = None) -> None:
+    async def emit(
+        self, kind: EventType, *, node_id: str | None = None, count: int | None = None,
+        invocation_id: str | None = None, parent_invocation_id: str | None = None, depth: int | None = None,
+    ) -> None:
         async with self._lock:
             if self._sink is None:
                 return
             self._sequence += 1
-            event = RunEvent(kind, self._run_id, self._sequence, monotonic_ns(), node_id, count)
+            event: RunEvent
+            if invocation_id is None:
+                event = RunEvent(kind, self._run_id, self._sequence, monotonic_ns(), node_id, count)
+            else:
+                if depth is None:
+                    raise ValueError("Composed events require invocation depth")
+                event = AgentRunEvent(kind, self._run_id, self._sequence, monotonic_ns(), node_id, count,
+                                      invocation_id=invocation_id, parent_invocation_id=parent_invocation_id, depth=depth)
             try:
                 result = self._sink(event)
                 if isawaitable(result):
                     await result
+            except asyncio.CancelledError:
+                # An observer can itself await a cancelled future or raise
+                # CancelledError. Isolate that failure unless this execution
+                # task was actually cancelled.
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise
+                self._sink = None
             except Exception:  # noqa: BLE001 - observer is deliberately isolated
                 # Telemetry failure must not turn an already-executed tool into
-                # a failed/replayable tool. Disable the failed observer. Genuine
-                # task cancellation still propagates (CancelledError is not Exception).
+                # a failed/replayable tool. Disable the failed observer.
                 self._sink = None
 
     def close(self) -> None:

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 from collections.abc import Awaitable, Callable
 
@@ -85,6 +86,13 @@ def reset_stream_abort_check(token) -> None:
 
 
 def check_stream_abort() -> None:
+    """Check the active execution's cooperative signal and task cancellation."""
     check = _abort_check_var.get()
     if check is not None:
         check()
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:  # May be used by a host outside an event loop.
+        task = None
+    if task is not None and task.cancelling():
+        raise asyncio.CancelledError()

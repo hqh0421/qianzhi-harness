@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qianzhi-harness"
-version = "0.4.0.dev2"
+version = "0.4.0.dev3"
 description = "A thin, deterministic embedded Python Agent Runtime & Harness SDK"
 readme = "README.md"
 license = "Apache-2.0"
