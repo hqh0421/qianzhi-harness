@@ -6,7 +6,7 @@
 <text x="30" y="48" font-size="34" font-weight="750" fill="#0f172a" text-anchor="start">Qianzhi Harness</text>
 <text x="32" y="76" font-size="17" font-weight="400" fill="#475569" text-anchor="start">Own the runtime. Bring your own agents, models and tools.</text>
 <rect x="1065" y="25" width="340" height="45" rx="10" fill="#e8f4ff" stroke="#bfdbfe" stroke-width="1.4"/>
-<text x="1235" y="53" font-size="15" font-weight="700" fill="#1d4e89" text-anchor="middle">0.3 DEV · VERIFIED LOCAL CANDIDATE</text>
+<text x="1235" y="53" font-size="15" font-weight="700" fill="#1d4e89" text-anchor="middle">OPEN SOURCE · APACHE-2.0</text>
 <rect x="272" y="102" width="896" height="84" rx="13" fill="#ffffff" stroke="#d6e1ea" stroke-width="1.4"/>
 <text x="292" y="129" font-size="19" font-weight="700" fill="#15283d" text-anchor="start">Developer  /  host application</text>
 <text x="292" y="157" font-size="15" font-weight="400" fill="#475569" text-anchor="start">Python SDK · Agent / run_react · structured output · workflow nodes</text>
