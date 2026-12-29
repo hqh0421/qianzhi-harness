@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -47,6 +47,20 @@ __all__ = [
 ]
 
 _RETRYABLE_STATUS = frozenset({408, 409, 429, 500, 502, 503, 504})
+_PRE_DISPATCH_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+RetryPolicy = Literal["legacy", "pre_dispatch_only"]
+
+
+def _safe_retry_delay(attempt: int) -> float:
+    return min(0.25 * (2 ** min(attempt, 5)), 5.0)
+
+
+def _pre_dispatch_confirmed(client: httpx.AsyncClient, response_started: bool) -> bool:
+    # HTTPX invokes response hooks before returning the Response to this
+    # adapter. A hook can raise a connect-class error even after dispatch.
+    # Custom request hooks are also opaque. Fail closed rather than replay.
+    return not response_started and not any(client.event_hooks.values())
+
 
 class ModelStreamError(RuntimeError):
     """Incomplete/invalid upstream stream. The request may have executed upstream.
@@ -267,7 +281,10 @@ class _StreamAccumulator:
 class OpenAICompatibleChatModel(ChatModelBase):
     """Async OpenAI-compatible chat model adapter (Ollama / ZhiShu LiteLLM / cloud APIs).
 
-    Includes bounded retry/backoff for retryable HTTP/network failures and fast-fail for 400/401/403.
+    Default legacy retries preserve historical behavior. For consequential or
+    metered calls, select retry_policy="pre_dispatch_only": retries only when
+    the HTTPX transport reports a connection/pool establishment failure before
+    a response starts. This is not proof of upstream billing or exactly-once.
     """
 
     def __init__(
@@ -284,7 +301,13 @@ class OpenAICompatibleChatModel(ChatModelBase):
         stream: bool = False,
         stream_usage: bool = True,
         trust_env: bool = True,
+        retry_policy: RetryPolicy = "legacy",
     ) -> None:
+        if retry_policy not in ("legacy", "pre_dispatch_only"):
+            raise ValueError("Unknown model retry policy")
+        if retry_policy == "pre_dispatch_only" and (type(max_retries) is not int or max_retries < 0):
+            raise ValueError("pre_dispatch_only requires a non-negative integer max_retries")
+        self.retry_policy = retry_policy
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
@@ -310,6 +333,7 @@ class OpenAICompatibleChatModel(ChatModelBase):
             stream=self.stream_enabled,
             stream_usage=self.stream_usage,
             trust_env=self.trust_env,
+            retry_policy=self.retry_policy,
         )
 
     def _body(self, messages: list[BaseMessage]) -> dict[str, Any]:
@@ -332,6 +356,8 @@ class OpenAICompatibleChatModel(ChatModelBase):
         owns_client = self._client is None
         client = self._client or httpx.AsyncClient(timeout=self.timeout, trust_env=self.trust_env)
         try:
+            if self.retry_policy == "pre_dispatch_only":
+                return await self._invoke_pre_dispatch_only(client, url, body, headers)
             for attempt in range(self.max_retries + 1):
                 check_stream_abort()
                 try:
@@ -354,11 +380,46 @@ class OpenAICompatibleChatModel(ChatModelBase):
             if owns_client:
                 await client.aclose()
 
+    async def _invoke_pre_dispatch_only(
+        self, client: httpx.AsyncClient, url: str, body: dict[str, Any], headers: dict[str, str],
+    ) -> AIMessage:
+        for attempt in range(self.max_retries + 1):
+            check_stream_abort()
+            response_started = False
+            request = client.build_request("POST", url, json=body, headers=headers)
+            try:
+                # Do not allow a client redirect/auth challenge to issue a
+                # second request behind the SDK retry policy. Explicit headers
+                # (including the configured API key) remain in use.
+                response = await client.send(request, stream=True, follow_redirects=False, auth=None)
+                response_started = True
+                try:
+                    response.raise_for_status()
+                    await response.aread()
+                    return self._parse_response(response.json())
+                finally:
+                    await response.aclose()
+            except _PRE_DISPATCH_ERRORS:
+                # Do not expose a misleading connection-establishment error
+                # if a response was observed or event hooks obscure the phase.
+                if not _pre_dispatch_confirmed(client, response_started):
+                    raise httpx.RequestError(
+                        "Request phase uncertain; upstream result may be unknown",
+                        request=request,
+                    ) from None
+                if attempt >= self.max_retries:
+                    raise
+                check_stream_abort()
+                await asyncio.sleep(_safe_retry_delay(attempt))
+        raise RuntimeError("Exhausted model retries")
+
     async def astream(self, messages: list[BaseMessage]) -> AIMessage:
         """Explicit SSE invocation; separate text/reasoning sinks and strict tool assembly.
 
-        Only connection-establishment errors or an explicit 429 rejection may
-        retry. Any other transport exception leaves the upstream result unknown.
+        Legacy mode retries connection failures and explicit 429 responses.
+        The opt-in pre_dispatch_only policy retries connection/pool establishment
+        failures before response headers, never HTTP statuses. Any other
+        transport exception may leave the upstream result unknown.
         A provider must send finish_reason and [DONE]; terminal usage is optional.
         Injected clients retain their own proxy/TLS policy (trust_env only applies
         to internally constructed clients).
@@ -371,6 +432,11 @@ class OpenAICompatibleChatModel(ChatModelBase):
             headers["Authorization"] = f"Bearer {self.api_key}"
         owns_client = self._client is None
         client = self._client or httpx.AsyncClient(timeout=self.timeout, trust_env=self.trust_env)
+        safe = self.retry_policy == "pre_dispatch_only"
+        # Prevent client-level redirect or challenge/response replays in safe
+        # mode. Custom transports/hooks must honor the same phase contract.
+        request_options = {"follow_redirects": False, "auth": None} if safe else {}
+        connection_errors = _PRE_DISPATCH_ERRORS if safe else (httpx.ConnectError, httpx.ConnectTimeout)
         try:
             for attempt in range(self.max_retries + 1):
                 check_stream_abort()
@@ -378,9 +444,9 @@ class OpenAICompatibleChatModel(ChatModelBase):
                 retry_delay = None
                 try:
                     async with client.stream("POST", f"{self.base_url}/chat/completions", json=body,
-                                             headers=headers) as response:
+                                             headers=headers, **request_options) as response:
                         response_started = True
-                        if response.status_code == 429 and attempt < self.max_retries:
+                        if not safe and response.status_code == 429 and attempt < self.max_retries:
                             retry = response.headers.get("Retry-After")
                             retry_delay = min(float(retry) if retry and retry.isdigit() else 0.25 * (2**attempt), 5.0)
                         else:
@@ -401,15 +467,17 @@ class OpenAICompatibleChatModel(ChatModelBase):
                                     check_stream_abort()
                                     return result.complete()
                             raise ModelStreamError("missing_terminal_event")
-                except (httpx.ConnectError, httpx.ConnectTimeout):
-                    if response_started:
+                except connection_errors:
+                    if response_started or (safe and not _pre_dispatch_confirmed(client, response_started)):
                         raise ModelStreamError("stream_transport_failure") from None
                     if attempt >= self.max_retries:
                         raise ModelStreamError("connection_failure", upstream_result_unknown=False) from None
-                    retry_delay = 0.25 * (2**attempt)
+                    retry_delay = _safe_retry_delay(attempt) if safe else 0.25 * (2**attempt)
                 except httpx.RequestError:
                     raise ModelStreamError("stream_transport_failure") from None
                 if retry_delay is not None:
+                    if safe:
+                        check_stream_abort()
                     await asyncio.sleep(min(retry_delay, 5.0))
                     continue
             raise ModelStreamError("retries_exhausted")
