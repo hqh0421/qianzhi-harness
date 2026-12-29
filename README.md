@@ -1,6 +1,6 @@
 # Qianzhi-Harness
 
-**English** | [简体中文](README.zh-CN.md)
+**English** | [简体中文](README.zh-CN.md) | [Roadmap](docs/ROADMAP.md)
 
 > **An embeddable Python agent runtime and harness SDK.**
 
