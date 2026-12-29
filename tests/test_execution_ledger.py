@@ -55,6 +55,57 @@ async def ledger(tmp_path):
     return result
 
 
+async def test_custom_ledger_mismatched_cached_receipt_is_not_disclosed():
+    calls = []
+    wrong = bind_operation(OperationKey("other-principal","operation-01"),tool=NAME,revision="1",arguments={"amount":4})
+
+    class IncorrectLedger:
+        async def setup(self): pass
+        async def claim(self,binding):
+            return OperationReceipt(wrong,"unexpected","secret")
+        async def record_receipt(self,binding,receipt):
+            raise AssertionError("must not persist incorrect receipt")
+        async def reconcile(self,binding,*,lookup_receipt):
+            raise AssertionError("must not reconcile")
+
+    async def execute(args,scope,binding):
+        calls.append(args)
+        raise AssertionError("must not dispatch on receipt mismatch")
+    tool=make_tool(IncorrectLedger(),execute)
+    with pytest.raises(OperationConflict):
+        await tool.ainvoke({"amount":4},scope=SCOPE)
+    assert not calls
+
+
+def test_bind_operation_rejects_non_json_normalized_keys():
+    with pytest.raises(ValueError,match="finite JSON"):
+        bind_operation(KEY,tool=NAME,revision="1",arguments={"nested":{1:"non-string"}})
+
+
+async def test_suppressed_claim_or_receipt_never_grants_unsafe_replay(ledger):
+    count=0
+
+    async def execute(args,scope,binding):
+        nonlocal count
+        count+=1
+        return OperationReceipt(binding,"r1","verified")
+
+    tool=make_tool(ledger,execute)
+    with sqlite3.connect(ledger.db_path) as db:
+        db.execute("CREATE TRIGGER ignore_claim BEFORE INSERT ON qz_operation_ledger BEGIN SELECT RAISE(IGNORE); END")
+    with pytest.raises(OperationConflict,match="not persisted"):
+        await tool.ainvoke({"amount":4},scope=SCOPE)
+    assert count==0
+    with sqlite3.connect(ledger.db_path) as db:
+        db.execute("DROP TRIGGER ignore_claim")
+        db.execute("CREATE TRIGGER ignore_receipt BEFORE UPDATE ON qz_operation_ledger BEGIN SELECT RAISE(IGNORE); END")
+    with pytest.raises(OperationRecoveryRequired,match="not persisted"):
+        await tool.ainvoke({"amount":4},scope=SCOPE)
+    with pytest.raises(OperationRecoveryRequired):
+        await tool.ainvoke({"amount":4},scope=SCOPE)
+    assert count==1
+
+
 async def test_normalized_identity_cache_conflict_revoke_and_cross_scope(ledger):
     calls = []
     grant = True

@@ -1,6 +1,6 @@
 """Opt-in durable host-authorized tool execution.
 
-A local SQLite ledger, not a distributed transaction or authorization server.
+Pluggable operation ledgers are not distributed transactions or authorization servers.
 The host binds business operation identity, scope, revision and authorization.
 Unknown external effects never automatically replay. Trusted host code may
 reconcile an in-flight operation against an authoritative external receipt.
@@ -14,16 +14,17 @@ from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import aiosqlite
 from pydantic import BaseModel
 
-from qianzhi_harness.engine.sqlite_setup import setup_sqlite_schema
 from qianzhi_harness.engine.middleware import ToolScope
-from qianzhi_harness.engine.tools import HostTool
+from qianzhi_harness.engine.sqlite_setup import setup_sqlite_schema
+from qianzhi_harness.engine.tools import HostTool, _json_value
 
 __all__ = [
+    "ExecutionLedger",
     "OperationBinding",
     "OperationConflict",
     "OperationDenied",
@@ -111,12 +112,38 @@ class OperationReceipt:
             raise ValueError("Receipt result must be bounded text")
 
 
+@runtime_checkable
+class ExecutionLedger(Protocol):
+    """Trusted host-side persistence contract for atomic claims and receipts.
+
+    Claim returns None only after durably acquiring a new operation. A
+    completed bound receipt may be returned; an uncertain operation must
+    raise OperationRecoveryRequired. Implementations must never auto-replay.
+    Custom ledgers are trusted host integrations, not model-provided objects.
+    """
+
+    async def setup(self) -> None: ...
+
+    async def claim(self, binding: OperationBinding) -> OperationReceipt | None: ...
+
+    async def record_receipt(self, binding: OperationBinding, receipt: OperationReceipt) -> None: ...
+
+    async def reconcile(
+        self, binding: OperationBinding, *,
+        lookup_receipt: Callable[[OperationBinding], Awaitable[OperationReceipt | None]],
+    ) -> bool: ...
+
+
 def bind_operation(
     key: OperationKey, *, tool: str, revision: str, arguments: dict[str, Any],
 ) -> OperationBinding:
     """Digest normalized host-validated arguments, without storing raw arguments."""
-    if type(arguments) is not dict:
-        raise ValueError("Expected normalized object arguments")
+    try:
+        valid = type(arguments) is dict and _json_value(arguments)
+    except RecursionError:
+        valid = False
+    if not valid:
+        raise ValueError("Expected normalized finite JSON object arguments")
     wire = json.dumps(arguments, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     encoded = wire.encode("utf-8")
     if len(encoded) > _MAX_ARGS_BYTES:
@@ -184,16 +211,18 @@ class SqliteExecutionLedger:
                 if row[3] != "completed":
                     raise OperationRecoveryRequired("Operation unknown or still running; no automatic replay")
                 return OperationReceipt(binding, row[4], row[5])
-            await db.execute(
+            cursor = await db.execute(
                 "INSERT INTO qz_operation_ledger(scope,operation_id,tool,revision,request_sha256,status) "
                 "VALUES(?,?,?,?,?,'in_flight')",
                 (binding.key.scope, binding.key.operation_id, binding.tool,
                  binding.revision, binding.request_sha256),
             )
+            if cursor.rowcount != 1:
+                raise OperationConflict("Operation claim was not persisted")
             await db.commit()
             return None
 
-    async def _record_receipt(self, binding: OperationBinding, receipt: OperationReceipt) -> None:
+    async def record_receipt(self, binding: OperationBinding, receipt: OperationReceipt) -> None:
         if type(receipt) is not OperationReceipt or receipt.binding != binding:
             raise OperationConflict("Receipt is not bound to the claimed operation")
         async with aiosqlite.connect(self.db_path) as db:
@@ -206,11 +235,13 @@ class SqliteExecutionLedger:
                 if (row[4], row[5]) != (receipt.receipt_id, receipt.result):
                     raise OperationConflict("Operation already has a different receipt")
                 return
-            await db.execute(
+            cursor = await db.execute(
                 "UPDATE qz_operation_ledger SET status='completed',receipt_id=?,result=?,"
                 "completed_at=datetime('now') WHERE scope=? AND operation_id=? AND status='in_flight'",
                 (receipt.receipt_id, receipt.result, binding.key.scope, binding.key.operation_id),
             )
+            if cursor.rowcount != 1:
+                raise OperationRecoveryRequired("Receipt was not persisted")
             await db.commit()
 
     async def reconcile(
@@ -235,7 +266,7 @@ class SqliteExecutionLedger:
         receipt = await lookup_receipt(binding)
         if receipt is None:
             return False
-        await self._record_receipt(binding, receipt)
+        await self.record_receipt(binding, receipt)
         return True
 
 
@@ -249,7 +280,7 @@ def durable_tool(
     revision: str,
     description: str,
     args_schema: type[BaseModel] | None,
-    ledger: SqliteExecutionLedger,
+    ledger: ExecutionLedger,
     identify: Callable[[dict[str, Any], ToolScope], OperationKey | Awaitable[OperationKey]],
     authorize: Callable[[OperationBinding, dict[str, Any], ToolScope], bool | Awaitable[bool]],
     execute: Callable[[dict[str, Any], ToolScope, OperationBinding], Awaitable[OperationReceipt]],
@@ -266,8 +297,8 @@ def durable_tool(
     """
     _identifier(name)
     _identifier(revision)
-    if not isinstance(ledger, SqliteExecutionLedger):
-        raise TypeError("Expected SqliteExecutionLedger")
+    if not isinstance(ledger, ExecutionLedger):
+        raise TypeError("Expected a trusted ExecutionLedger adapter")
     if not all(callable(fn) for fn in (identify, authorize, execute)):
         raise TypeError("Durable tool requires trusted identify, authorize and execute callbacks")
 
@@ -284,9 +315,13 @@ def durable_tool(
         existing = await ledger.claim(binding)
         await check()
         if existing is not None:
+            if type(existing) is not OperationReceipt or existing.binding != binding:
+                raise OperationConflict("Ledger returned a receipt bound to another operation")
             return existing.result
         receipt = await execute(deepcopy(arguments), scope, binding)
-        await ledger._record_receipt(binding, receipt)
+        if type(receipt) is not OperationReceipt or receipt.binding != binding:
+            raise OperationConflict("Receipt is not bound to the claimed operation")
+        await ledger.record_receipt(binding, receipt)
         await check()
         return receipt.result
 

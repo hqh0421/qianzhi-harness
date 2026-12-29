@@ -17,9 +17,10 @@ from qianzhi_harness.graph import (
     StateGraph,
 )
 from qianzhi_harness.ledger import (
-    OperationBinding, OperationConflict, OperationDenied, OperationError, OperationKey,
+    ExecutionLedger, OperationBinding, OperationConflict, OperationDenied, OperationError, OperationKey,
     OperationReceipt, OperationRecoveryRequired, SqliteExecutionLedger, bind_operation, durable_tool,
 )
+from qianzhi_harness.pg_ledger import PostgresExecutionLedger
 from qianzhi_harness.mcp import MCPConnectionError, MCPConnector, MCPServerConfig
 from qianzhi_harness.toolkit import HostContext, ToolRegistry, function_tool
 from qianzhi_harness.engine import (
@@ -77,7 +78,7 @@ from qianzhi_harness.profiles import (
 from qianzhi_harness.runtime import BudgetGuardMiddleware, ModelStreamError, OpenAICompatibleChatModel, create_harness_loop
 from qianzhi_harness.sqlite_store import SqliteAgentStore
 
-__version__ = "0.4.0.dev1"
+__version__ = "0.4.0.dev2"
 
 __all__ = [
     "__version__",
@@ -85,6 +86,7 @@ __all__ = [
     "Agent", "AgentBoundaryError", "AgentConfig", "AgentDelegation", "AgentLimits", "AgentResult", "AgentRun",
     "ConditionalRoute", "END", "GraphBudgetExceeded", "GraphCheckpoint", "GraphConflictError", "GraphError",
     "GraphRecoveryRequired", "GraphStore", "InMemoryGraphStore", "SqliteGraphStore", "StateGraph",
+    "ExecutionLedger", "PostgresExecutionLedger",
     "OperationBinding", "OperationConflict", "OperationDenied", "OperationError", "OperationKey",
     "OperationReceipt", "OperationRecoveryRequired", "SqliteExecutionLedger", "bind_operation", "durable_tool",
     "MCPConnectionError", "MCPConnector", "MCPServerConfig",

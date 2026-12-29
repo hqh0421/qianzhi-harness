@@ -2,7 +2,7 @@
 
 [简体中文](execution-ledger.zh-CN.md)
 
-The optional durable Python tool boundary uses a local SQLite ledger. It complements graph checkpoints: a task checkpoint alone does not prove whether an external write happened.
+The optional durable Python tool boundary supports SQLite and PostgreSQL ledgers via the trusted ExecutionLedger adapter protocol. It complements graph checkpoints: a task checkpoint alone does not prove whether an external write happened.
 
 Use **durable_tool** rather than a plain HostTool for an operation whose result must survive process death. The host provides the trusted business operation key (scope plus operation ID), revision, authorization and a handler returning a verified OperationReceipt. Never use an LLM-generated tool call ID as the business identity. The same intended business operation must map to the same authoritative key across model calls, retries, checkpoints and processes.
 
@@ -22,3 +22,14 @@ Run the self-contained synthetic example:
 For the cross-process fault injection and recovery tests:
 
     python -m pytest tests/test_execution_ledger.py -q
+
+## PostgreSQL and host-owned adapters
+
+Install the optional postgres extra. Supply a trusted async connection factory (for example, a configured psycopg pool's connection method) yielding exclusive idle autocommit connections with dict_row and one host-selected schema. The PostgreSQL adapter uses unique operation keys, transactional claims and synchronous commit before dispatch; it refuses outer transactions. It does not provision a server or fence old primaries on failover.
+
+    ledger = PostgresExecutionLedger(pool.connection)
+    await ledger.setup()
+
+Pass that ledger to durable_tool exactly as with SQLite. A host can implement ExecutionLedger to bridge an existing authoritative business-operation ledger, provided its claim, receipt and reconciliation semantics are equivalent and actually tested. Do not substitute an in-memory cache or an unverified receipt. The reusable PostgreSQL tests exercise real isolated cold setup, independent processes, concurrent claims, cancellation and authoritative downstream reconciliation.
+
+For a self-contained synthetic database example, run examples/postgres_durable_tool.py with the disposable test database settings documented in that example.
