@@ -262,5 +262,6 @@ ruff check src tests
 ## 社区协作
 
 - [贡献指南](CONTRIBUTING.md)
+- [分支与版本发布规范](docs/RELEASE.md)
 - [社区行为准则](CODE_OF_CONDUCT.md)
 - [安全政策](SECURITY.md)：疑似漏洞应私密报告，不要在公开 Issue 中披露细节。

@@ -262,5 +262,6 @@ This independent SDK is distributed under the [Apache License 2.0](LICENSE) (SPD
 ## Community resources
 
 - [Contributing guide](CONTRIBUTING.md)
+- [Branch and release policy](docs/RELEASE.md)
 - [Code of conduct](CODE_OF_CONDUCT.md)
 - [Security policy](SECURITY.md): report suspected vulnerabilities privately; do not disclose details in public issues.

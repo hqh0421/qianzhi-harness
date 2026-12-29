@@ -34,11 +34,11 @@ Tests live in [tests/](tests/). Prefer synthetic inputs, in-memory/temporary SQL
 
 ### Submitting a pull request
 
-1. Fork the repository and create a focused branch.
+1. Fork the repository and create a focused topic branch from `dev`; see the [branch and release policy](docs/RELEASE.md).
 2. Keep the diff small; preserve public API compatibility or document intentional breaking changes. Add regression tests for tool execution, guardrails, checkpoint recovery or profile behavior where relevant.
 3. Update affected docs, including both language READMEs if public behavior changes. Avoid internal URLs, keys, private data and generated local artifacts.
 4. Run applicable tests/lint and include the actual results in the pull request template. Review changes for permission boundaries, untrusted input, external tool side effects and dependency risk.
-5. Submit against the default branch. Maintainers may request changes; submission does not guarantee merge or a release date.
+5. Submit ordinary changes against `dev`, not `main`. Release PRs target `main` under the documented release gate. Maintainers may request changes; submission does not guarantee merge or a release date.
 
 ## 简体中文
 
@@ -72,8 +72,8 @@ ruff check src tests
 
 ### 提交 Pull Request
 
-1. Fork 仓库并创建独立的变更分支。
+1. Fork 仓库，从 `dev` 创建独立主题分支；参阅[分支与版本发布规范](docs/RELEASE.md)。
 2. 保持改动聚焦；尽量保持公开 API 兼容，有意引入的破坏性变更须明确记录。按需增加工具执行、护栏、检查点恢复或模型档位的回归测试。
 3. 更新受影响的文档；若公开行为变化，同步更新两种语言的 README。不要提交内部 URL、密钥、私有数据或本地生成文件。
 4. 运行适用的测试与 lint，在 PR 模板中记录实际结果。关注权限边界、不可信输入、外部工具副作用与依赖风险。
-5. 向默认分支提交 PR。维护者可能要求修改；提交不代表保证合并或确定发布日期。
+5. 普通变更向 `dev` 提交 PR，不直接向 `main` 开发。发布 PR 按门禁合入 `main`。维护者可能要求修改；提交不代表保证合并或确定发布日期。
