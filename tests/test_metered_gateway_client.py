@@ -262,3 +262,62 @@ async def test_idempotency_read_timeout_never_replays(stream):
         assert caught.value.idempotency_key == "read-timeout" and caught.value.upstream_result_unknown
     else:
         assert caught.value.request.headers["Idempotency-Key"] == "read-timeout"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("id", None), ("id", "chatcmpl-other"), ("object", None), ("object", "chat.completion.chunk"),
+    ("model", None), ("model", "other-model"), ("header", None), ("header", "other"),
+    ("header", "duplicate"),
+])
+async def test_request_linked_identity_fails_before_usage_or_tool_release(field, value):
+    seen = []
+    def transport(request):
+        seen.append(request)
+        data = {"id": "chatcmpl-request-1", "object": "chat.completion", "model": "fixture-model",
+                "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {"role": "assistant",
+                    "content": "", "tool_calls": [{"id": "t1", "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"}}]}}], "usage": USAGE}
+        headers = [("X-Request-Id", "request-1")]
+        if field == "header":
+            headers = [] if value is None else [("X-Request-Id", "request-1"), ("X-Request-Id", "request-1")] if value == "duplicate" else [("X-Request-Id", value)]
+        elif value is None:
+            data.pop(field)
+        else:
+            data[field] = value
+        return httpx.Response(200, headers=headers, json=data)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        model = OpenAICompatibleChatModel(client=client, model="fixture-model", retry_policy="pre_dispatch_only",
+            idempotency_key_factory=lambda: "request-1", require_finish_reason=True,
+            require_request_linked_identity=True, max_retries=3).bind_tools([])
+        with pytest.raises(ModelResponseError) as caught:
+            await model.ainvoke(MESSAGES)
+    assert len(seen) == 1
+    assert caught.value.code == "unconfirmed_response_identity"
+    assert caught.value.usage_metadata is None and caught.value.upstream_result_unknown
+    assert caught.value.idempotency_key == "request-1"
+
+
+async def test_request_linked_identity_accepts_exact_gateway_completion():
+    def transport(request):
+        key = request.headers["Idempotency-Key"]
+        return httpx.Response(200, headers={"X-Request-Id": key}, json={
+            "id": "chatcmpl-" + key, "object": "chat.completion", "model": "fixture-model",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ready"}}],
+            "usage": USAGE})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        model = OpenAICompatibleChatModel(client=client, model="fixture-model", retry_policy="pre_dispatch_only",
+            idempotency_key_factory=lambda: "request-1", require_finish_reason=True,
+            require_request_linked_identity=True)
+        result = await model.bind_tools([]).ainvoke(MESSAGES)
+    assert result.content == "ready" and result.usage_metadata == {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10}
+
+
+async def test_request_linked_identity_refuses_unsafe_or_streaming_configuration():
+    common = dict(retry_policy="pre_dispatch_only", idempotency_key_factory=lambda: "request-1",
+                  require_finish_reason=True, require_request_linked_identity=True)
+    for overrides in ({"idempotency_key_factory": None}, {"require_finish_reason": False}, {"stream": True}):
+        with pytest.raises(ValueError, match="Request-linked identity"):
+            OpenAICompatibleChatModel(**{**common, **overrides})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: pytest.fail("stream reached transport"))) as client:
+        with pytest.raises(ValueError, match="does not support streaming"):
+            await OpenAICompatibleChatModel(client=client, **common).astream(MESSAGES)

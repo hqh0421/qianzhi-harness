@@ -4,7 +4,8 @@
 
 > **轻量、可嵌入的 Python Agent 运行时与 Harness SDK。**
 
-`v0.4.0.dev7` · 开发候选 · Python 3.11+ · [Apache-2.0](LICENSE)
+`v0.4.0.dev8` · 开发候选 · Python 3.11+ · [Apache-2.0](LICENSE)
+
 
 `qianzhi-harness` 抽离自千智（[Qianzhi](https://github.com/hqh0421/qianzhi)）AgentOS 平台的执行内核，专注于**轻量、有序执行与进程内集成**：无需部署 PostgreSQL、Redis 或重型服务编排，核心依赖 `pydantic`、`httpx` 与 `aiosqlite`（Python 3.11 另需 `typing-extensions` 类型兼容包），即可直连 Ollama、OpenAI 兼容端点或自定义模型适配器，构建具备明确执行与恢复原语的 Agent 应用。
 
@@ -260,6 +261,8 @@ model = OpenAICompatibleChatModel(
 安全模式为当前请求禁用 HTTPX 自动重定向与客户端认证挑战重放，显式 API Key/请求头认证仍有效。宿主需使用能够如实报告故障阶段的可信客户端及传输层；自定义传输、钩子、代理和网关可能隐藏派发阶段或自行重放。参见 [HTTPX 异常定义](https://www.python-httpx.org/exceptions/) 和 [超时定义](https://www.python-httpx.org/advanced/timeouts/)。这是 SDK 重试策略，不是供应商回执、结算保证或 exactly-once 合同。HTTP 状态与流式异常元数据描述协议观测，不能据此认定未收费。宿主负责请求准入、实际用量对账和 SDK 外基于真实合同授权的重试。
 
 ### 接入具备计量凭证的 OpenAI 兼容网关
+
+对于明确支持请求绑定完成响应的网关，可组合 `require_request_linked_identity=True`、`pre_dispatch_only`、`idempotency_key_factory`、`require_finish_reason=True` 和非流式模式。仅当 `X-Request-Id`、`id=chatcmpl-{key}`、`object=chat.completion` 及请求模型名完全匹配，才释放正文、工具和用量。未匹配时结果未知、不重放；这不是计费回执。普通供应商和流式模式不应开启此选项，持久对账仍由宿主负责。
 
 依据供应商实际模型限制设置输出预算，在网关支持关联回执时由宿主生成和保存请求标识：
 

@@ -4,7 +4,7 @@
 
 > **An embeddable Python agent runtime and harness SDK.**
 
-`v0.4.0.dev7` · Development candidate · Python 3.11+ · [Apache-2.0](LICENSE)
+`v0.4.0.dev8` · Development candidate · Python 3.11+ · [Apache-2.0](LICENSE)
 
 qianzhi-harness extracts the execution core from the [Qianzhi](https://github.com/hqh0421/qianzhi) AgentOS platform. Designed for lightweight, ordered, in-process execution. Its core depends on pydantic, httpx and aiosqlite, plus the typing-extensions backport on Python 3.11. Build agents with explicit orchestration and recovery primitives against Ollama, OpenAI-compatible endpoints or a custom model adapter without deploying PostgreSQL, Redis or a heavyweight orchestration service.
 
@@ -260,6 +260,8 @@ The default `retry_policy="legacy"` is retained for compatibility: non-streaming
 Safe mode disables HTTPX redirect following and client authentication challenge flows for these requests, preserving explicit API-key/header authentication. Use a trusted client/transport that reports failure phases faithfully; custom transports, hooks, proxies and gateways may otherwise hide dispatch or perform their own replays. See [HTTPX exception classes](https://www.python-httpx.org/exceptions/) and [timeouts](https://www.python-httpx.org/advanced/timeouts/). This is an SDK retry policy, not a supplier receipt, settlement guarantee or exactly-once contract. HTTP status and stream error metadata describe protocol observations, not proof that no charge occurred. Hosts own admission, usage reconciliation and any contract-authorized retry outside the SDK.
 
 ### Metered OpenAI-compatible gateways
+
+For gateways that explicitly implement a request-linked completion contract, opt in to `require_request_linked_identity=True` together with `pre_dispatch_only`, `idempotency_key_factory`, `require_finish_reason=True`, and non-streaming mode. The exact `X-Request-Id`, `id=chatcmpl-{key}`, `object=chat.completion`, and requested model alias must match before any answer, tool call or usage is released. Mismatch is an unknown outcome, never a replay or trusted receipt. Do not enable this for ordinary providers whose completion IDs are independent of request keys; The option is non-streaming only; the existing SSE adapter remains available without it. Persistent settlement remains the host’s responsibility.
 
 Configure a provider-approved output budget and supply a host-owned request identifier if the gateway supports a correlated receipt:
 

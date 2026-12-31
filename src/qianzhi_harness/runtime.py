@@ -326,6 +326,7 @@ class OpenAICompatibleChatModel(ChatModelBase):
         max_output_tokens: int | None = None,
         idempotency_key_factory: Callable[[], str] | None = None,
         require_finish_reason: bool = False,
+        require_request_linked_identity: bool = False,
     ) -> None:
         if retry_policy not in ("legacy", "pre_dispatch_only"):
             raise ValueError("Unknown model retry policy")
@@ -340,6 +341,14 @@ class OpenAICompatibleChatModel(ChatModelBase):
             raise ValueError("idempotency_key_factory requires pre_dispatch_only and a synchronous callable")
         if type(require_finish_reason) is not bool:
             raise ValueError("require_finish_reason must be bool")
+        if type(require_request_linked_identity) is not bool:
+            raise ValueError("require_request_linked_identity must be bool")
+        if require_request_linked_identity and (
+            retry_policy != "pre_dispatch_only" or idempotency_key_factory is None
+            or not require_finish_reason or stream
+        ):
+            raise ValueError("Request-linked identity requires non-streaming, strict finish, and a safe idempotency key")
+        self.require_request_linked_identity = require_request_linked_identity
         self.max_output_tokens = max_output_tokens
         self.idempotency_key_factory = idempotency_key_factory
         self.require_finish_reason = require_finish_reason
@@ -373,6 +382,7 @@ class OpenAICompatibleChatModel(ChatModelBase):
             max_output_tokens=self.max_output_tokens,
             idempotency_key_factory=self.idempotency_key_factory,
             require_finish_reason=self.require_finish_reason,
+            require_request_linked_identity=self.require_request_linked_identity,
         )
 
     def _request_headers(self) -> dict[str, str]:
@@ -477,6 +487,8 @@ class OpenAICompatibleChatModel(ChatModelBase):
         Injected clients retain their own proxy/TLS policy (trust_env only applies
         to internally constructed clients).
         """
+        if self.require_request_linked_identity:
+            raise ValueError("Request-linked completion identity does not support streaming")
         body = {**self._body(messages), "stream": True}
         if self.stream_usage:
             body["stream_options"] = {"include_usage": True}
@@ -548,6 +560,13 @@ class OpenAICompatibleChatModel(ChatModelBase):
             data = _strict_json(response.content)
         except (ValueError, RecursionError):
             raise ModelResponseError("invalid_response_json", idempotency_key=key) from None
+        if self.require_request_linked_identity:
+            # This is an opt-in gateway wire contract, not a billing receipt.
+            # Validate linkage *before* parsing or attributing any usage or tool.
+            if (not key or response.headers.get_list("X-Request-Id") != [key]
+                    or not isinstance(data, dict) or data.get("id") != "chatcmpl-" + key
+                    or data.get("object") != "chat.completion" or data.get("model") != self.model):
+                raise ModelResponseError("unconfirmed_response_identity", idempotency_key=key)
         return self._parse_response(data, require_finish_reason=self.require_finish_reason, idempotency_key=key)
 
     @staticmethod
