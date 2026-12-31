@@ -71,6 +71,36 @@ def http_server():
             process.wait()
 
 
+def _assert_process_exited(pid: int) -> None:
+    """Non-destructive process check on both POSIX and Windows."""
+    if os.name != "nt":
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+        return
+    # os.kill(pid, 0) is not a portable process probe on Windows.
+    # Query a wait-only handle; never terminate or signal the process.
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    k32.WaitForSingleObject.restype = wintypes.DWORD
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    k32.CloseHandle.restype = wintypes.BOOL
+    handle = k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        # ERROR_INVALID_PARAMETER for a positive PID means no such process;
+        # access denied and every other unexpected error fail the test.
+        assert ctypes.get_last_error() == 87, "Cannot verify subprocess exit"
+        return
+    try:
+        assert k32.WaitForSingleObject(handle, 0) == 0, "Subprocess still running"
+    finally:
+        k32.CloseHandle(handle)
+
+
 @pytest.mark.asyncio
 async def test_stdio_discovery_json_schema_allowlist_and_cleanup(monkeypatch):
     monkeypatch.setenv("MCP_UNRELATED_SECRET", "must-not-inherit")
@@ -93,8 +123,7 @@ async def test_stdio_discovery_json_schema_allowlist_and_cleanup(monkeypatch):
         assert payload["configured"] == "[REDACTED]"
         assert not payload["unrelated"] and secret not in probe.content
         pid = payload["pid"]
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+    _assert_process_exited(pid)
     assert (await echo.ainvoke({"value": "after"}, scope=scope("4"))).status == "error"
     with pytest.raises(MCPConnectionError):
         async with c:
@@ -381,8 +410,7 @@ async def test_initialize_timeout_reaps_subprocess(tmp_path):
             pass
     assert pid_file.exists()
     pid = int(pid_file.read_text())
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+    _assert_process_exited(pid)
 
 
 @pytest.mark.asyncio
