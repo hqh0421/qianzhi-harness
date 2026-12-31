@@ -6,10 +6,12 @@ import asyncio
 import json
 import re
 from collections.abc import Awaitable, Callable, Sequence
+from inspect import iscoroutine, iscoroutinefunction
 from typing import Any, Literal
 
 import httpx
 
+from qianzhi_harness.dispatch import _mask_dispatch
 from qianzhi_harness.engine import (
     AgentLoop,
     AIMessage,
@@ -42,6 +44,7 @@ from qianzhi_harness.profiles import ConstraintProfile, ToolBudgetCapMiddleware,
 __all__ = [
     "BudgetGuardMiddleware",
     "ModelStreamError",
+    "ModelResponseError",
     "OpenAICompatibleChatModel",
     "create_harness_loop",
 ]
@@ -62,6 +65,23 @@ def _pre_dispatch_confirmed(client: httpx.AsyncClient, response_started: bool) -
     return not response_started and not any(client.event_hooks.values())
 
 
+class ModelResponseError(RuntimeError):
+    """Explicit non-stream completion failure; never replay automatically.
+
+    Reported usage is retained only when it is a complete, consistent observation.
+    No provider body, arguments, URL or secret is exposed in the exception text.
+    """
+
+    def __init__(self, code: str, *, finish_reason: str | None = None,
+                 usage_metadata: dict[str, int] | None = None, idempotency_key: str | None = None):
+        super().__init__(f"Model response failed: {code}; upstream request may have executed")
+        self.code = code
+        self.finish_reason = finish_reason
+        self.usage_metadata = usage_metadata
+        self.idempotency_key = idempotency_key
+        self.upstream_result_unknown = True
+
+
 class ModelStreamError(RuntimeError):
     """Incomplete/invalid upstream stream. The request may have executed upstream.
 
@@ -75,6 +95,7 @@ class ModelStreamError(RuntimeError):
         self.code = code
         self.upstream_result_unknown = upstream_result_unknown
         self.http_status = http_status
+        self.idempotency_key: str | None = None
 
 
 _MAX_STREAM_BYTES = 16 * 1024 * 1024
@@ -82,7 +103,7 @@ _MAX_EVENT_BYTES = 1024 * 1024
 _MAX_TOOL_CALLS = 256
 
 
-def _strict_json(text: str) -> Any:
+def _strict_json(text: str | bytes) -> Any:
     def object_pairs(items):
         out = {}
         for key, value in items:
@@ -302,11 +323,26 @@ class OpenAICompatibleChatModel(ChatModelBase):
         stream_usage: bool = True,
         trust_env: bool = True,
         retry_policy: RetryPolicy = "legacy",
+        max_output_tokens: int | None = None,
+        idempotency_key_factory: Callable[[], str] | None = None,
+        require_finish_reason: bool = False,
     ) -> None:
         if retry_policy not in ("legacy", "pre_dispatch_only"):
             raise ValueError("Unknown model retry policy")
         if retry_policy == "pre_dispatch_only" and (type(max_retries) is not int or max_retries < 0):
             raise ValueError("pre_dispatch_only requires a non-negative integer max_retries")
+        if max_output_tokens is not None and (type(max_output_tokens) is not int or max_output_tokens < 1):
+            raise ValueError("max_output_tokens must be a positive integer")
+        if idempotency_key_factory is not None and (
+            not callable(idempotency_key_factory) or iscoroutinefunction(idempotency_key_factory)
+            or retry_policy != "pre_dispatch_only"
+        ):
+            raise ValueError("idempotency_key_factory requires pre_dispatch_only and a synchronous callable")
+        if type(require_finish_reason) is not bool:
+            raise ValueError("require_finish_reason must be bool")
+        self.max_output_tokens = max_output_tokens
+        self.idempotency_key_factory = idempotency_key_factory
+        self.require_finish_reason = require_finish_reason
         self.retry_policy = retry_policy
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -334,7 +370,23 @@ class OpenAICompatibleChatModel(ChatModelBase):
             stream_usage=self.stream_usage,
             trust_env=self.trust_env,
             retry_policy=self.retry_policy,
+            max_output_tokens=self.max_output_tokens,
+            idempotency_key_factory=self.idempotency_key_factory,
+            require_finish_reason=self.require_finish_reason,
         )
+
+    def _request_headers(self) -> dict[str, str]:
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        if self.idempotency_key_factory is not None:
+            # A host-supplied identifier callback is not a provider receipt observer.
+            with _mask_dispatch():
+                key = self.idempotency_key_factory()
+            if iscoroutine(key):
+                key.close()
+            if type(key) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", key):
+                raise ValueError("Invalid model idempotency key")
+            headers["Idempotency-Key"] = key
+        return headers
 
     def _body(self, messages: list[BaseMessage]) -> dict[str, Any]:
         body: dict[str, Any] = {
@@ -342,6 +394,8 @@ class OpenAICompatibleChatModel(ChatModelBase):
             "messages": to_openai_messages(messages),
             "temperature": self.temperature,
         }
+        if self.max_output_tokens is not None:
+            body["max_tokens"] = self.max_output_tokens
         if self._tools:
             body["tools"] = [to_openai_tool(t) for t in self._tools]
         return body
@@ -350,7 +404,7 @@ class OpenAICompatibleChatModel(ChatModelBase):
         if self.stream_enabled:
             return await self.astream(messages)
         body = self._body(messages)
-        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        headers = self._request_headers()
         url = f"{self.base_url}/chat/completions"
 
         owns_client = self._client is None
@@ -373,8 +427,7 @@ class OpenAICompatibleChatModel(ChatModelBase):
                     await asyncio.sleep(min(delay, 5.0))
                     continue
                 resp.raise_for_status()
-                data = resp.json()
-                return self._parse_response(data)
+                return self._parse_http_response(resp, headers)
             raise RuntimeError("Exhausted model retries")
         finally:
             if owns_client:
@@ -396,7 +449,7 @@ class OpenAICompatibleChatModel(ChatModelBase):
                 try:
                     response.raise_for_status()
                     await response.aread()
-                    return self._parse_response(response.json())
+                    return self._parse_http_response(response, headers)
                 finally:
                     await response.aclose()
             except _PRE_DISPATCH_ERRORS:
@@ -427,9 +480,7 @@ class OpenAICompatibleChatModel(ChatModelBase):
         body = {**self._body(messages), "stream": True}
         if self.stream_usage:
             body["stream_options"] = {"include_usage": True}
-        headers = {"Accept": "text/event-stream", "Accept-Encoding": "identity"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        headers = {**self._request_headers(), "Accept": "text/event-stream", "Accept-Encoding": "identity"}
         owns_client = self._client is None
         client = self._client or httpx.AsyncClient(timeout=self.timeout, trust_env=self.trust_env)
         safe = self.retry_policy == "pre_dispatch_only"
@@ -465,7 +516,10 @@ class OpenAICompatibleChatModel(ChatModelBase):
                                 if result.done:
                                     # DONE is an explicit protocol terminal; do not wait for the server to close.
                                     check_stream_abort()
-                                    return result.complete()
+                                    message = result.complete()
+                                    if "Idempotency-Key" in headers:
+                                        message.response_metadata["idempotency_key"] = headers["Idempotency-Key"]
+                                    return message
                             raise ModelStreamError("missing_terminal_event")
                 except connection_errors:
                     if response_started or (safe and not _pre_dispatch_confirmed(client, response_started)):
@@ -481,37 +535,92 @@ class OpenAICompatibleChatModel(ChatModelBase):
                     await asyncio.sleep(min(retry_delay, 5.0))
                     continue
             raise ModelStreamError("retries_exhausted")
+        except ModelStreamError as exc:
+            exc.idempotency_key = headers.get("Idempotency-Key")
+            raise
         finally:
             if owns_client:
                 await client.aclose()
 
+    def _parse_http_response(self, response: httpx.Response, headers: dict[str, str]) -> AIMessage:
+        key = headers.get("Idempotency-Key")
+        try:
+            data = _strict_json(response.content)
+        except (ValueError, RecursionError):
+            raise ModelResponseError("invalid_response_json", idempotency_key=key) from None
+        return self._parse_response(data, require_finish_reason=self.require_finish_reason, idempotency_key=key)
+
     @staticmethod
-    def _parse_response(data: dict[str, Any]) -> AIMessage:
-        choice = (data.get("choices") or [{}])[0]
-        msg = choice.get("message") or {}
+    def _parse_response(data: Any, *, require_finish_reason: bool = False,
+                        idempotency_key: str | None = None) -> AIMessage:
+        usage_raw = data.get("usage") if isinstance(data, dict) else None
+        usage = None
+        names = ("prompt_tokens", "completion_tokens", "total_tokens")
+        if isinstance(usage_raw, dict) and all(
+            type(usage_raw.get(n)) is int and 0 <= usage_raw[n] <= 2**63 - 1 for n in names
+        ):
+            if usage_raw["prompt_tokens"] + usage_raw["completion_tokens"] == usage_raw["total_tokens"]:
+                usage = dict(zip(("input_tokens", "output_tokens", "total_tokens"), (usage_raw[n] for n in names)))
+        def fail(code: str, finish: str | None = None) -> None:
+            raise ModelResponseError(code, finish_reason=finish, usage_metadata=usage, idempotency_key=idempotency_key)
+        if not isinstance(data, dict) or data.get("error") is not None:
+            fail("provider_error_response")
+        choices = data.get("choices")
+        if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+            fail("invalid_choices")
+        choice = choices[0]
+        if require_finish_reason and "index" in choice and (type(choice["index"]) is not int or choice["index"] != 0):
+            fail("invalid_choice_index")
+        finish = choice.get("finish_reason")
+        if "finish_reason" in choice or require_finish_reason:
+            if finish not in ("stop", "tool_calls"):
+                fail("incomplete_finish", finish if finish in ("length", "content_filter", "function_call") else None)
+        msg = choice.get("message")
+        if not isinstance(msg, dict):
+            fail("invalid_message")
+        if require_finish_reason:
+            if msg.get("role") not in (None, "assistant") or msg.get("function_call") is not None:
+                fail("unsupported_message", finish)
+            if msg.get("content") is not None and not isinstance(msg["content"], str):
+                fail("invalid_content", finish)
+        raw_calls = msg.get("tool_calls")
+        if raw_calls is not None and not isinstance(raw_calls, list):
+            fail("invalid_tool_calls", finish)
+        if (finish == "stop" and raw_calls) or (finish == "tool_calls" and not raw_calls):
+            fail("inconsistent_tool_finish", finish)
+        if require_finish_reason and raw_calls is not None and len(raw_calls) > _MAX_TOOL_CALLS:
+            fail("tool_call_limit", finish)
         tool_calls: list[dict[str, Any]] = []
-        for tc in msg.get("tool_calls") or []:
-            fn = tc.get("function") or {}
+        seen_ids: set[str] = set()
+        for tc in raw_calls or []:
+            if not isinstance(tc, dict) or not isinstance(tc.get("function"), dict):
+                fail("invalid_tool_call", finish)
+            fn = tc["function"]
+            if require_finish_reason:
+                call_id, name = tc.get("id"), fn.get("name")
+                if tc.get("type") not in (None, "function"):
+                    fail("unsupported_tool_type", finish)
+                if (type(call_id) is not str or not call_id or call_id in seen_ids
+                        or type(name) is not str or not name):
+                    fail("invalid_tool_identity", finish)
+                seen_ids.add(call_id)
             raw_args = fn.get("arguments")
             try:
                 parsed = _strict_json(raw_args) if isinstance(raw_args, str) else raw_args
             except (ValueError, RecursionError):
                 parsed = None
+            if require_finish_reason and not isinstance(parsed, dict):
+                fail("invalid_tool_arguments", finish)
             # Never map malformed/non-object arguments to an executable empty object.
             # A fixed JSON-null sentinel also avoids leaking raw upstream arguments.
             args = parsed if isinstance(parsed, dict) else "null"
             tool_calls.append({"id": tc.get("id") or "", "name": fn.get("name") or "", "args": args})
-        usage_raw = data.get("usage")
-        usage = (
-            {
-                "input_tokens": int(usage_raw.get("prompt_tokens") or 0),
-                "output_tokens": int(usage_raw.get("completion_tokens") or 0),
-                "total_tokens": int(usage_raw.get("total_tokens") or 0),
-            }
-            if isinstance(usage_raw, dict)
-            else None
-        )
-        return AIMessage(content=str(msg.get("content") or ""), tool_calls=tool_calls, usage_metadata=usage)
+        metadata: dict[str, Any] = {}
+        if finish is not None:
+            metadata["finish_reason"] = finish
+        if idempotency_key is not None:
+            metadata["idempotency_key"] = idempotency_key
+        return AIMessage(content=str(msg.get("content") or ""), tool_calls=tool_calls, usage_metadata=usage, response_metadata=metadata)
 
 
 class BudgetGuardMiddleware(Middleware):

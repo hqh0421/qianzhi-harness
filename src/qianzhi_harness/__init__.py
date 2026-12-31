@@ -79,10 +79,10 @@ from qianzhi_harness.profiles import (
     infer_profile_from_model,
     resolve_profile,
 )
-from qianzhi_harness.runtime import BudgetGuardMiddleware, ModelStreamError, OpenAICompatibleChatModel, create_harness_loop
+from qianzhi_harness.runtime import BudgetGuardMiddleware, ModelStreamError, ModelResponseError, OpenAICompatibleChatModel, create_harness_loop
 from qianzhi_harness.sqlite_store import SqliteAgentStore
 
-__version__ = "0.4.0.dev6"
+__version__ = "0.4.0.dev7"
 
 __all__ = [
     "__version__",
@@ -94,7 +94,7 @@ __all__ = [
     "OperationBinding", "OperationConflict", "OperationDenied", "OperationError", "OperationKey",
     "OperationReceipt", "OperationRecoveryRequired", "SqliteExecutionLedger", "bind_operation", "durable_tool",
     "MCPConnectionError", "MCPConnector", "MCPServerConfig",
-    "HostContext", "ToolRegistry", "function_tool", "EventSink", "EventType", "RunEvent", "AgentRunEvent", "ModelStreamError",
+    "HostContext", "ToolRegistry", "function_tool", "EventSink", "EventType", "RunEvent", "AgentRunEvent", "ModelStreamError", "ModelResponseError",
     "ModelDispatchContext", "ModelDispatchDenied", "ModelDispatchHookError", "ModelDispatchHooks",
     "ModelDispatchOutcome", "ModelReceipt", "current_model_dispatch", "report_model_receipt",
     "AIMessage",

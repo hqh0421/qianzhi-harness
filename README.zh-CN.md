@@ -4,7 +4,7 @@
 
 > **轻量、可嵌入的 Python Agent 运行时与 Harness SDK。**
 
-`v0.4.0.dev6` · 开发候选 · Python 3.11+ · [Apache-2.0](LICENSE)
+`v0.4.0.dev7` · 开发候选 · Python 3.11+ · [Apache-2.0](LICENSE)
 
 `qianzhi-harness` 抽离自千智（[Qianzhi](https://github.com/hqh0421/qianzhi)）AgentOS 平台的执行内核，专注于**轻量、有序执行与进程内集成**：无需部署 PostgreSQL、Redis 或重型服务编排，核心依赖 `pydantic`、`httpx` 与 `aiosqlite`（Python 3.11 另需 `typing-extensions` 类型兼容包），即可直连 Ollama、OpenAI 兼容端点或自定义模型适配器，构建具备明确执行与恢复原语的 Agent 应用。
 
@@ -258,6 +258,25 @@ model = OpenAICompatibleChatModel(
 默认 `retry_policy="legacy"` 保持兼容：非流式调用可能重试读写超时以及 HTTP 408/409/429/500/502/503/504；原生 SSE 可能重试连接失败和明确的 429 响应。**旧重试策略可能重复已派发请求并增加费用。**
 
 安全模式为当前请求禁用 HTTPX 自动重定向与客户端认证挑战重放，显式 API Key/请求头认证仍有效。宿主需使用能够如实报告故障阶段的可信客户端及传输层；自定义传输、钩子、代理和网关可能隐藏派发阶段或自行重放。参见 [HTTPX 异常定义](https://www.python-httpx.org/exceptions/) 和 [超时定义](https://www.python-httpx.org/advanced/timeouts/)。这是 SDK 重试策略，不是供应商回执、结算保证或 exactly-once 合同。HTTP 状态与流式异常元数据描述协议观测，不能据此认定未收费。宿主负责请求准入、实际用量对账和 SDK 外基于真实合同授权的重试。
+
+### 接入具备计量凭证的 OpenAI 兼容网关
+
+依据供应商实际模型限制设置输出预算，在网关支持关联回执时由宿主生成和保存请求标识：
+
+```python
+from uuid import uuid4
+from qianzhi_harness import OpenAICompatibleChatModel
+
+model = OpenAICompatibleChatModel(
+    retry_policy="pre_dispatch_only",
+    max_retries=0,
+    max_output_tokens=512,  # 按实际模型和供应商限额配置
+    idempotency_key_factory=lambda: uuid4().hex,
+    require_finish_reason=True,
+)
+```
+
+每次逻辑模型调用只在供应商回执报告权限之外调用一次同步宿主标识工厂；允许的派发前重试沿用原标识，后续新调用向工厂申请新标识。需要持久对账时宿主应在派发前分配并记录自己的标识。这只发送 `Idempotency-Key`，不保证供应商普遍支持 exactly-once。`max_output_tokens` 可选，映射 OpenAI 兼容的 `max_tokens`，SDK 不擅自设置统一上限。显式非法或截断的非流式终态抛出 `ModelResponseError`，不会释放部分工具调用；开启严格终态后，缺少 finish_reason 也会拒绝。仅保留完整且自洽的供应商报告用量，否则保持未知而非补零。非密钥请求标识可从对应响应或异常元数据获取（HTTPX 异常可查询原请求头）；真实回执和结算仍须宿主核验。
 
 ## 宿主可信模型派发（开发候选）
 

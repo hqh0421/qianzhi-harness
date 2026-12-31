@@ -4,7 +4,7 @@
 
 > **An embeddable Python agent runtime and harness SDK.**
 
-`v0.4.0.dev6` · Development candidate · Python 3.11+ · [Apache-2.0](LICENSE)
+`v0.4.0.dev7` · Development candidate · Python 3.11+ · [Apache-2.0](LICENSE)
 
 qianzhi-harness extracts the execution core from the [Qianzhi](https://github.com/hqh0421/qianzhi) AgentOS platform. Designed for lightweight, ordered, in-process execution. Its core depends on pydantic, httpx and aiosqlite, plus the typing-extensions backport on Python 3.11. Build agents with explicit orchestration and recovery primitives against Ollama, OpenAI-compatible endpoints or a custom model adapter without deploying PostgreSQL, Redis or a heavyweight orchestration service.
 
@@ -258,6 +258,25 @@ Both regular JSON and native SSE calls honor the policy, including after `bind_t
 The default `retry_policy="legacy"` is retained for compatibility: non-streaming calls may retry read/write timeouts and HTTP 408/409/429/500/502/503/504; native SSE may retry connection failures and explicit 429 responses. **Legacy retries may repeat already-dispatched work and incur additional charges.**
 
 Safe mode disables HTTPX redirect following and client authentication challenge flows for these requests, preserving explicit API-key/header authentication. Use a trusted client/transport that reports failure phases faithfully; custom transports, hooks, proxies and gateways may otherwise hide dispatch or perform their own replays. See [HTTPX exception classes](https://www.python-httpx.org/exceptions/) and [timeouts](https://www.python-httpx.org/advanced/timeouts/). This is an SDK retry policy, not a supplier receipt, settlement guarantee or exactly-once contract. HTTP status and stream error metadata describe protocol observations, not proof that no charge occurred. Hosts own admission, usage reconciliation and any contract-authorized retry outside the SDK.
+
+### Metered OpenAI-compatible gateways
+
+Configure a provider-approved output budget and supply a host-owned request identifier if the gateway supports a correlated receipt:
+
+```python
+from uuid import uuid4
+from qianzhi_harness import OpenAICompatibleChatModel
+
+model = OpenAICompatibleChatModel(
+    retry_policy="pre_dispatch_only",
+    max_retries=0,
+    max_output_tokens=512,  # choose from the actual model/provider limits
+    idempotency_key_factory=lambda: uuid4().hex,
+    require_finish_reason=True,
+)
+```
+
+The synchronous host factory is evaluated once per logical model invocation, outside the provider receipt-reporting capability and the same identifier is retained for any permitted pre-dispatch retry; a subsequent invocation asks the factory for a new identifier. Hosts requiring durable reconciliation should allocate and record their own identifier before dispatch. This sends `Idempotency-Key`, not a universal provider-side exactly-once guarantee. `max_output_tokens` is optional and translates to OpenAI-compatible `max_tokens`; the SDK does not invent a new default limit. Explicit invalid/truncated non-stream terminals raise `ModelResponseError` without releasing partial tool calls; requiring a finish reason also rejects omitted terminals. Complete, internally consistent reported usage is retained, otherwise usage is unknown rather than fabricated zero. Where present, the non-secret key is available in response or error metadata (HTTPX failures retain it in the request headers) for host reconciliation. A receipt/settlement must still be verified by the host.
 
 ## Trusted host model dispatch (development candidate)
 
