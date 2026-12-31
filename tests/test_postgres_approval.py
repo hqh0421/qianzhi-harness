@@ -33,6 +33,12 @@ parts = conninfo_to_dict(DSN)
 if parts.get("host") != "127.0.0.1" or parts.get("dbname") != "harness_approval_qa":
     raise RuntimeError("Only a dedicated loopback harness_approval_qa database is allowed")
 
+@pytest.fixture(scope="session")
+def event_loop_policy():
+    # psycopg requires a selector loop on Windows; don't change SDK global policy.
+    return asyncio.WindowsSelectorEventLoopPolicy() if os.name == "nt" else asyncio.DefaultEventLoopPolicy()
+
+
 CFG = {"configurable": {"thread_id": "pg-approval"}}
 
 

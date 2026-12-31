@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
 from pydantic import BaseModel
-from test_postgres_approval import connect
+from test_postgres_approval import connect, event_loop_policy as event_loop_policy
 from test_postgres_approval import schema as _schema_fixture
 
 from qianzhi_harness import (
@@ -256,6 +257,16 @@ async def test_pg_real_cross_process_commit_then_crash_reconciliation(schema):
         await QianzhiAgentStore(conn).setup()
 
     async def worker(mode):
+        # Windows psycopg needs a SelectorEventLoop, which cannot create async
+        # subprocesses. Use a real child process and thread-backed nonblocking wait.
+        if os.name == "nt":
+            p = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), schema, mode])
+            try:
+                return await asyncio.to_thread(p.wait, 20)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    await asyncio.to_thread(p.wait, 5)
         p=await asyncio.create_subprocess_exec(sys.executable,str(Path(__file__).resolve()),schema,mode)
         try:
             return await asyncio.wait_for(p.wait(),20)
@@ -273,4 +284,6 @@ async def test_pg_real_cross_process_commit_then_crash_reconciliation(schema):
 
 
 if __name__=="__main__":
+    if os.name == "nt":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     sys.exit(asyncio.run(_crash_worker(sys.argv[1],sys.argv[2])))
