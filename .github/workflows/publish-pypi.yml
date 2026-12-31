@@ -1,0 +1,39 @@
+name: Publish verified SDK release to PyPI
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pypi-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'hqh0421/qianzhi-harness' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/qianzhi-harness/
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Retrieve and verify exact accepted release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          base=https://github.com/hqh0421/qianzhi-harness/releases/download/v0.4.0.dev8
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' "$base/qianzhi_harness-0.4.0.dev8-py3-none-any.whl" -o dist/qianzhi_harness-0.4.0.dev8-py3-none-any.whl
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' "$base/qianzhi_harness-0.4.0.dev8.tar.gz" -o dist/qianzhi_harness-0.4.0.dev8.tar.gz
+          printf '%s\n' \
+            'cb2fa626ac26a56c1d9a8b285d0c1d1b4b0fb1fc19c140d21d3a9ba79e108acb  dist/qianzhi_harness-0.4.0.dev8-py3-none-any.whl' \
+            '3736659f413b30c2734c82096c27c8646f4bb850bb5f4db017819eaaa9f72b9f  dist/qianzhi_harness-0.4.0.dev8.tar.gz' | sha256sum -c -
+      - name: Publish through PyPI Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
+          attestations: true
