@@ -132,7 +132,7 @@ def _identity_json(response: httpx.Response) -> bool:
 
 async def _bounded_body(response: httpx.Response, limit: int, key: str | None) -> bytes:
     declared = response.headers.get("Content-Length")
-    if declared and (not declared.isascii() or not declared.isdecimal() or len(declared) > 20 or int(declared) > limit):
+    if declared is not None and (not declared.isascii() or not declared.isdecimal() or len(declared) > 20 or int(declared) > limit):
         raise ModelResponseError("gateway_body_size_limit", idempotency_key=key)
     contents = bytearray()
     async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
@@ -140,6 +140,8 @@ async def _bounded_body(response: httpx.Response, limit: int, key: str | None) -
         if len(contents) + len(chunk) > limit:
             raise ModelResponseError("gateway_body_size_limit", idempotency_key=key)
         contents.extend(chunk)
+    if declared is not None and len(contents) != int(declared):
+        raise ModelResponseError("gateway_body_length_mismatch", idempotency_key=key)
     return bytes(contents)
 
 async def _sse_data(response: httpx.Response):
@@ -513,12 +515,16 @@ class OpenAICompatibleChatModel(ChatModelBase):
                 response = await client.send(request, stream=True, follow_redirects=False, auth=None)
                 response_started = True
                 try:
-                    response.raise_for_status()
                     if self.gateway_settlement is not None:
+                        # Settlement requires a complete, ordinary HTTP 200 body.
+                        # HTTPX considers other 2xx responses successful, including 206.
+                        if response.status_code != 200 or "Content-Range" in response.headers:
+                            raise ModelResponseError("gateway_completion_status", idempotency_key=headers.get("Idempotency-Key"))
                         if not _identity_json(response):
                             raise ModelResponseError("invalid_gateway_completion_encoding", idempotency_key=headers.get("Idempotency-Key"))
                         raw = await _bounded_body(response, self.gateway_settlement.max_response_bytes, headers.get("Idempotency-Key"))
                         return self._parse_http_response(response, headers, raw=raw)
+                    response.raise_for_status()
                     await response.aread()
                     return self._parse_http_response(response, headers)
                 finally:
@@ -527,14 +533,23 @@ class OpenAICompatibleChatModel(ChatModelBase):
                 # Do not expose a misleading connection-establishment error
                 # if a response was observed or event hooks obscure the phase.
                 if not _pre_dispatch_confirmed(client, response_started):
+                    if self.gateway_settlement is not None:
+                        raise ModelResponseError("gateway_completion_unconfirmed", idempotency_key=headers.get("Idempotency-Key")) from None
                     raise httpx.RequestError(
                         "Request phase uncertain; upstream result may be unknown",
                         request=request,
                     ) from None
                 if attempt >= self.max_retries:
+                    if self.gateway_settlement is not None:
+                        raise ModelResponseError("gateway_completion_unconfirmed", idempotency_key=headers.get("Idempotency-Key")) from None
                     raise
                 check_stream_abort()
                 await asyncio.sleep(_safe_retry_delay(attempt))
+            except httpx.HTTPError:
+                # No provider payload or URL is returned and no ambiguous POST is retried.
+                if self.gateway_settlement is not None:
+                    raise ModelResponseError("gateway_completion_unconfirmed", idempotency_key=headers.get("Idempotency-Key")) from None
+                raise
         raise RuntimeError("Exhausted model retries")
 
     async def _verify_gateway_settlement(self, client: httpx.AsyncClient, base: str,
@@ -566,7 +581,7 @@ class OpenAICompatibleChatModel(ChatModelBase):
                 request.headers.pop("Idempotency-Key", None)
                 receipt = await client.send(request, stream=True, follow_redirects=False, auth=None)
                 try:
-                    if receipt.status_code != 200 or not _identity_json(receipt):
+                    if receipt.status_code != 200 or "Content-Range" in receipt.headers or not _identity_json(receipt):
                         fail("gateway_receipt_unavailable")
                     raw = await _bounded_body(receipt, 256 * 1024, key)
                     try:

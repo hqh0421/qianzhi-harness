@@ -201,3 +201,113 @@ async def test_absolute_gateway_deadline_includes_completion_and_prevents_lookup
             await model(client,timeout=.01).ainvoke(MESSAGES)
     assert calls == ["POST"] and error.value.upstream_result_unknown
     assert error.value.idempotency_key == KEY
+
+
+@pytest.mark.parametrize("fault,expected", [
+    ("partial", "gateway_completion_status"),
+    ("range-header", "gateway_completion_status"),
+    ("created", "gateway_completion_status"),
+    ("service-unavailable", "gateway_completion_status"),
+    ("redirect", "gateway_completion_status"),
+    ("read-error", "gateway_completion_unconfirmed"),
+    ("declared-long", "gateway_body_length_mismatch"),
+    ("declared-short", "gateway_body_length_mismatch"),
+    ("declared-empty", "gateway_body_size_limit"),
+    ("receipt-declared-long", "gateway_body_length_mismatch"),
+])
+async def test_gateway_exact_http_boundary_never_releases_tool(fault, expected, tmp_path):
+    from pydantic import BaseModel
+    from qianzhi_harness import HostTool, ModelDispatchHooks, SqliteAgentStore, create_harness_loop
+
+    class Empty(BaseModel):
+        pass
+
+    calls, effects, outcomes = [], [], []
+    async def lookup(args, scope):
+        effects.append(args)
+        return {"synthetic": True}
+
+    def transport(req):
+        calls.append(req.method)
+        headers = {"Content-Type": "application/json", "X-Request-Id": KEY}
+        if req.method == "GET":
+            raw = json.dumps(LEDGER).encode()
+            if fault == "receipt-declared-long":
+                headers["Content-Length"] = str(len(raw) + 1)
+            return httpx.Response(200, headers=headers, content=raw)
+        raw = json.dumps(completion(tool=True)).encode()
+        if fault == "read-error":
+            raise httpx.RemoteProtocolError("private simulated peer message", request=req)
+        if fault == "partial":
+            return httpx.Response(206, headers=headers, content=raw)
+        if fault == "range-header":
+            headers["Content-Range"] = f"bytes 0-{len(raw)-1}/{len(raw)+1}"
+        if fault == "created":
+            return httpx.Response(201, headers=headers, content=raw)
+        if fault == "service-unavailable":
+            return httpx.Response(503, headers=headers, content=raw)
+        if fault == "redirect":
+            return httpx.Response(302, headers={**headers, "Location": "https://untrusted.invalid/"})
+        if fault == "declared-long":
+            headers["Content-Length"] = str(len(raw) + 1)
+        if fault == "declared-short":
+            headers["Content-Length"] = str(len(raw) - 1)
+        if fault == "declared-empty":
+            headers["Content-Length"] = ""
+        return httpx.Response(200, headers=headers, content=raw)
+
+    store = SqliteAgentStore(tmp_path / "http-boundary.sqlite")
+    await store.setup()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport), follow_redirects=True,
+                                 trust_env=False) as client:
+        loop = create_harness_loop(model=model(client), tools=[HostTool("lookup", args_schema=Empty, coroutine=lookup)],
+                                   checkpointer=store)
+        with pytest.raises(ModelResponseError, match=expected) as error:
+            await loop.ainvoke({"messages": MESSAGES}, {"configurable": {"thread_id": "boundary"}},
+                               dispatch_hooks=ModelDispatchHooks(terminal=outcomes.append))
+    assert error.value.idempotency_key == KEY and error.value.upstream_result_unknown
+    assert "private simulated" not in str(error.value) and "untrusted.invalid" not in str(error.value)
+    assert calls == (["POST", "GET"] if fault.startswith("receipt-") else ["POST"])
+    assert effects == []
+    assert len(outcomes) == 1 and outcomes[0].status == "failed_unknown" and outcomes[0].receipts is None
+
+
+async def test_gateway_completion_connection_error_after_response_hook_is_unknown():
+    calls = []
+    def transport(req):
+        calls.append(req.method)
+        return httpx.Response(200, headers={"X-Request-Id": KEY}, json=completion(tool=True))
+
+    async def hook(response):
+        raise httpx.ConnectError("private hook failure", request=response.request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport),
+                                 event_hooks={"response": [hook]}, trust_env=False) as client:
+        with pytest.raises(ModelResponseError, match="gateway_completion_unconfirmed") as error:
+            await model(client).ainvoke(MESSAGES)
+    assert calls == ["POST"] and error.value.idempotency_key == KEY
+    assert error.value.upstream_result_unknown and "private" not in str(error.value)
+
+
+async def test_response_body_disconnect_is_typed_unknown_and_closed():
+    calls, closed = [], []
+
+    class Broken(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"id":'
+            raise httpx.RemoteProtocolError("private body failure")
+
+        async def aclose(self):
+            closed.append(True)
+
+    def transport(req):
+        calls.append(req.method)
+        return httpx.Response(200, headers={"Content-Type": "application/json", "X-Request-Id": KEY},
+                              stream=Broken())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport), trust_env=False) as client:
+        with pytest.raises(ModelResponseError, match="gateway_completion_unconfirmed") as error:
+            await model(client).ainvoke(MESSAGES)
+    assert calls == ["POST"] and closed
+    assert error.value.upstream_result_unknown and error.value.idempotency_key == KEY
+    assert "private body" not in str(error.value)
