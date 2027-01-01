@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from inspect import iscoroutine, iscoroutinefunction
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpx
 
 from qianzhi_harness.dispatch import _mask_dispatch
+from qianzhi_harness.gateway import GatewaySettlementPolicy
 from qianzhi_harness.engine import (
     AgentLoop,
     AIMessage,
@@ -121,6 +124,23 @@ def _strict_json(text: str | bytes) -> Any:
     json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")
     return result
 
+
+def _identity_json(response: httpx.Response) -> bool:
+    return (response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() == "application/json"
+            and response.headers.get("Content-Encoding", "identity").strip().lower() in ("", "identity"))
+
+
+async def _bounded_body(response: httpx.Response, limit: int, key: str | None) -> bytes:
+    declared = response.headers.get("Content-Length")
+    if declared and (not declared.isascii() or not declared.isdecimal() or len(declared) > 20 or int(declared) > limit):
+        raise ModelResponseError("gateway_body_size_limit", idempotency_key=key)
+    contents = bytearray()
+    async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+        check_stream_abort()
+        if len(contents) + len(chunk) > limit:
+            raise ModelResponseError("gateway_body_size_limit", idempotency_key=key)
+        contents.extend(chunk)
+    return bytes(contents)
 
 async def _sse_data(response: httpx.Response):
     """Yield complete SSE data events, with strict UTF-8 and bounded buffering."""
@@ -327,6 +347,7 @@ class OpenAICompatibleChatModel(ChatModelBase):
         idempotency_key_factory: Callable[[], str] | None = None,
         require_finish_reason: bool = False,
         require_request_linked_identity: bool = False,
+        gateway_settlement: GatewaySettlementPolicy | None = None,
     ) -> None:
         if retry_policy not in ("legacy", "pre_dispatch_only"):
             raise ValueError("Unknown model retry policy")
@@ -348,6 +369,24 @@ class OpenAICompatibleChatModel(ChatModelBase):
             or not require_finish_reason or stream
         ):
             raise ValueError("Request-linked identity requires non-streaming, strict finish, and a safe idempotency key")
+        if gateway_settlement is not None:
+            if type(gateway_settlement) is not GatewaySettlementPolicy:
+                raise ValueError("Expected explicit GatewaySettlementPolicy")
+            if (not require_request_linked_identity or type(max_output_tokens) is not int
+                    or not 1 <= max_output_tokens <= gateway_settlement.max_context_tokens
+                    or type(api_key) is not str or not api_key
+                    or not api_key.isascii() or any(c.isspace() for c in api_key)
+                    or trust_env is not False
+                    or type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0):
+                raise ValueError("Gateway settlement requires request-linked identity, bearer and bounded budgets")
+            endpoint = urlsplit(base_url)
+            if (any(ord(c) < 33 or ord(c) == 127 for c in base_url)
+                    or endpoint.scheme not in ("http", "https") or not endpoint.hostname
+                    or endpoint.username is not None or endpoint.password is not None
+                    or endpoint.query or endpoint.fragment
+                    or (endpoint.scheme == "http" and endpoint.hostname not in ("127.0.0.1", "::1"))):
+                raise ValueError("Gateway settlement requires HTTPS or loopback HTTP, without URI credentials/query")
+        self.gateway_settlement = gateway_settlement
         self.require_request_linked_identity = require_request_linked_identity
         self.max_output_tokens = max_output_tokens
         self.idempotency_key_factory = idempotency_key_factory
@@ -383,6 +422,7 @@ class OpenAICompatibleChatModel(ChatModelBase):
             idempotency_key_factory=self.idempotency_key_factory,
             require_finish_reason=self.require_finish_reason,
             require_request_linked_identity=self.require_request_linked_identity,
+            gateway_settlement=self.gateway_settlement,
         )
 
     def _request_headers(self) -> dict[str, str]:
@@ -416,12 +456,28 @@ class OpenAICompatibleChatModel(ChatModelBase):
         body = self._body(messages)
         headers = self._request_headers()
         url = f"{self.base_url}/chat/completions"
+        if self.gateway_settlement is not None:
+            headers["Accept-Encoding"] = "identity"
 
         owns_client = self._client is None
         client = self._client or httpx.AsyncClient(timeout=self.timeout, trust_env=self.trust_env)
         try:
             if self.retry_policy == "pre_dispatch_only":
-                return await self._invoke_pre_dispatch_only(client, url, body, headers)
+                if self.gateway_settlement is None:
+                    return await self._invoke_pre_dispatch_only(client, url, body, headers)
+                started = asyncio.get_running_loop().time()
+                # Bound the complete opt-in logical call, including safe connection
+                # retries and receipt lookup. Cancellation from the caller remains
+                # cancellation; only this deadline produces an unknown outcome.
+                try:
+                    async with asyncio.timeout(self.timeout):
+                        message = await self._invoke_pre_dispatch_only(client, url, body, headers)
+                        await self._verify_gateway_settlement(
+                            client, url.removesuffix("/chat/completions"), body["model"],
+                            headers, message, self.timeout - (asyncio.get_running_loop().time() - started))
+                        return message
+                except TimeoutError:
+                    raise ModelResponseError("gateway_call_deadline", idempotency_key=headers.get("Idempotency-Key")) from None
             for attempt in range(self.max_retries + 1):
                 check_stream_abort()
                 try:
@@ -458,6 +514,11 @@ class OpenAICompatibleChatModel(ChatModelBase):
                 response_started = True
                 try:
                     response.raise_for_status()
+                    if self.gateway_settlement is not None:
+                        if not _identity_json(response):
+                            raise ModelResponseError("invalid_gateway_completion_encoding", idempotency_key=headers.get("Idempotency-Key"))
+                        raw = await _bounded_body(response, self.gateway_settlement.max_response_bytes, headers.get("Idempotency-Key"))
+                        return self._parse_http_response(response, headers, raw=raw)
                     await response.aread()
                     return self._parse_http_response(response, headers)
                 finally:
@@ -475,6 +536,57 @@ class OpenAICompatibleChatModel(ChatModelBase):
                 check_stream_abort()
                 await asyncio.sleep(_safe_retry_delay(attempt))
         raise RuntimeError("Exhausted model retries")
+
+    async def _verify_gateway_settlement(self, client: httpx.AsyncClient, base: str,
+                                         model: str, headers: dict[str, str],
+                                         message: AIMessage, remaining: float) -> None:
+        policy = self.gateway_settlement
+        key = headers.get("Idempotency-Key")
+        usage = message.usage_metadata
+
+        def fail(code: str) -> None:
+            raise ModelResponseError(code, usage_metadata=usage, idempotency_key=key)
+
+        if not policy or not key or not usage or remaining <= 0:
+            fail("gateway_receipt_unconfirmed")
+        names = ("input_tokens", "output_tokens", "total_tokens")
+        if (not all(type(usage.get(n)) is int and 0 <= usage[n] <= policy.max_context_tokens for n in names)
+                or usage["input_tokens"] + usage["output_tokens"] != usage["total_tokens"]
+                or usage["output_tokens"] > self.max_output_tokens):
+            fail("gateway_receipt_usage_unconfirmed")
+        check_stream_abort()
+        budget = min(policy.lookup_timeout, remaining)
+        try:
+            async with asyncio.timeout(budget):
+                request = client.build_request(
+                    "GET", f"{base}/requests/{key}",
+                    headers={"Authorization": headers["Authorization"], "Accept": "application/json",
+                             "Accept-Encoding": "identity"}, timeout=budget)
+                # A receipt lookup is read-only, never a second business dispatch.
+                request.headers.pop("Idempotency-Key", None)
+                receipt = await client.send(request, stream=True, follow_redirects=False, auth=None)
+                try:
+                    if receipt.status_code != 200 or not _identity_json(receipt):
+                        fail("gateway_receipt_unavailable")
+                    raw = await _bounded_body(receipt, 256 * 1024, key)
+                    try:
+                        data = _strict_json(raw)
+                    except (ValueError, RecursionError):
+                        fail("gateway_receipt_invalid")
+                    if not policy.match(data, request_id=key, model=model, usage=usage,
+                                        max_output_tokens=self.max_output_tokens):
+                        fail("gateway_receipt_mismatch")
+                finally:
+                    await receipt.aclose()
+        except ModelResponseError:
+            raise
+        except Exception:
+            # Opaque transport/hooks cannot prove settlement; never leak their payload.
+            fail("gateway_receipt_unconfirmed")
+        check_stream_abort()
+        # Sanitized internal ledger observation, never a provider invoice or
+        # monetary settlement claim; raw receipt/key identity is not returned.
+        message.response_metadata["gateway_ledger"] = "settled"
 
     async def astream(self, messages: list[BaseMessage]) -> AIMessage:
         """Explicit SSE invocation; separate text/reasoning sinks and strict tool assembly.
@@ -554,10 +666,10 @@ class OpenAICompatibleChatModel(ChatModelBase):
             if owns_client:
                 await client.aclose()
 
-    def _parse_http_response(self, response: httpx.Response, headers: dict[str, str]) -> AIMessage:
+    def _parse_http_response(self, response: httpx.Response, headers: dict[str, str], *, raw: bytes | None = None) -> AIMessage:
         key = headers.get("Idempotency-Key")
         try:
-            data = _strict_json(response.content)
+            data = _strict_json(response.content if raw is None else raw)
         except (ValueError, RecursionError):
             raise ModelResponseError("invalid_response_json", idempotency_key=key) from None
         if self.require_request_linked_identity:

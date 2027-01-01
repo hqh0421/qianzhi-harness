@@ -7,6 +7,7 @@ from qianzhi_harness.dispatch import (
     ModelDispatchOutcome, ModelReceipt, current_model_dispatch, report_model_receipt,
 )
 from qianzhi_harness.events import AgentRunEvent, EventSink, EventType, RunEvent
+from qianzhi_harness.gateway import GatewaySettlementPolicy
 from qianzhi_harness.graph import (
     END,
     ConditionalRoute,
@@ -82,7 +83,7 @@ from qianzhi_harness.profiles import (
 from qianzhi_harness.runtime import BudgetGuardMiddleware, ModelStreamError, ModelResponseError, OpenAICompatibleChatModel, create_harness_loop
 from qianzhi_harness.sqlite_store import SqliteAgentStore
 
-__version__ = "0.4.0.dev8"
+__version__ = "0.4.0.dev9"
 
 __all__ = [
     "__version__",
@@ -120,6 +121,7 @@ __all__ = [
     "ModelCall",
     "ModelOutcome",
     "OpenAICompatibleChatModel",
+    "GatewaySettlementPolicy",
     "OutputSchemaMiddleware",
     "PatchToolCallsMiddleware",
     "ProfileConfig",
