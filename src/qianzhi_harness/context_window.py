@@ -29,6 +29,7 @@ from qianzhi_harness.dispatch import (
     _invocation,
     _invoke_model,
     _mask_dispatch,
+    _ModelBudgetExhausted,
     current_model_dispatch,
 )
 from qianzhi_harness.engine import (
@@ -904,6 +905,18 @@ class ContextWindowPolicy:
             except asyncio.CancelledError as exc:
                 exc.context_report = finish_report("cancelled")
                 raise
+            except _ModelBudgetExhausted as exc:
+                # Shared SDK capacity was denied before any host hook or
+                # adapter invocation. A deterministic fallback is legal only
+                # when the host opted in, not on an unknown model outcome.
+                report = replace(report, compression_attempts=0, compression_duration_ms=0.0)
+                if semantic.fallback_to_trim:
+                    try:
+                        return self._fallback_or_error(request, base, report, "unavailable")
+                    except SemanticCompactionError:
+                        pass
+                exc.context_report = replace(report, compression_outcome="blocked")
+                raise
             except ModelDispatchDenied as exc:
                 exc.context_report = finish_report("blocked")
                 raise
@@ -996,7 +1009,8 @@ class ContextWindowMiddleware(Middleware):
     async def awrap_model_call(self, request: LoopRequest, handler: Callable[[LoopRequest], Awaitable[Any]]) -> Any:
         try:
             plan = await self.policy.aprepare(request, scoped_memory=self.scoped_memory)
-        except (SemanticCompactionError, ModelDispatchDenied, ModelDispatchHookError, asyncio.CancelledError) as exc:
+        except (SemanticCompactionError, ModelDispatchDenied, ModelDispatchHookError,
+                _ModelBudgetExhausted, asyncio.CancelledError) as exc:
             report = getattr(exc, "context_report", None)
             if type(report) is ContextWindowReport:
                 # A secondary report observer error cannot mask the original

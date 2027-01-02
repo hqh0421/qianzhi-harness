@@ -17,9 +17,9 @@ Keep GitHub and Gitee corresponding branches synchronized by ordinary fast-forwa
 The package version is declared in [pyproject.toml](../pyproject.toml), using Python’s PEP 440 version syntax and major/minor/patch semantics:
 
 - Increase **major** for incompatible public API changes, **minor** for backward-compatible features, **patch** for compatible fixes.
-- Use development prereleases such as `0.4.0.dev2` and corresponding annotated tags such as `v0.4.0.dev2`; release candidates may use `0.4.0rc1` / `v0.4.0rc1`.
+- Development metadata may use a PEP 440 suffix (for example `0.5.0.dev1`) for local/CI package builds. Identify iterations by commit SHA and PR; do not create routine dev/RC tags, GitHub/Gitee Releases or PyPI uploads. Reserve publishing for a verified stable version.
 - A stable version and annotated tag (for example `0.4.0` / `v0.4.0`) are reserved for a candidate that has passed the release gate. The tag must match the package metadata and point to the exact verified main commit.
-- Tags are immutable once shared. If a tagged build needs a fix, advance the version and create a new tag; do not move, delete, or reuse the old tag. A development tag is not a stable release or an instruction to publish to PyPI.
+- Tags are immutable once shared. If a tagged stable build needs a fix, advance the version rather than move, delete or reuse the tag. Existing historical development tags and releases remain immutable; do not publish new development or RC releases.
 
 ### Promotion and verification
 
@@ -45,9 +45,9 @@ GitHub、Gitee 对应分支应通过普通快进或经过审查的合并保持�
 包版本在 [pyproject.toml](../pyproject.toml) 中声明，使用 Python PEP 440 版本语法及主版本、次版本、修订版本语义：
 
 - **主版本**用于不兼容的公开 API 变更，**次版本**用于向后兼容的新功能，**修订版本**用于兼容性修复。
-- 开发预发布采用 `0.4.0.dev2` 等版本及相应带注释标签 `v0.4.0.dev2`；发布候选可使用 `0.4.0rc1` / `v0.4.0rc1`。
+- 开发元数据可使用 PEP 440 后缀（例如 `0.5.0.dev1`）用于本地/CI 安装包验收；以 commit SHA 和 PR 标识开发迭代，不例行创建 dev/RC 标签，不发 GitHub/Gitee Release，也不上传 PyPI。仅验收通过的稳定版本正式发布。
 - 稳定版本与带注释标签（例如 `0.4.0` / `v0.4.0`）仅用于通过发布门禁的候选，标签须与包元数据版本一致并指向精确验收的 main 提交。
-- 已共享标签不可变；若发现问题，应递增版本并新建标签，不移动、删除或复用旧标签。开发预发布标签不是正式稳定版，也不代表应发布到 PyPI。
+- 已共享标签不可变；稳定版若发现问题应递增版本并新建标签，不移动、删除或复用旧标签。既有历史开发标签和发布记录保持不可变；不新增开发或 RC Release。
 
 ### 合入与验收
 

@@ -22,6 +22,7 @@ from qianzhi_harness.memory_retrieval import (
     MemoryRetrievalError, MemoryRetrievalMiddleware, MemoryRetrievalReport, MemoryRetriever, SqliteLexicalMemoryStore,
 )
 from qianzhi_harness.observability import OpenTelemetryObserver
+from qianzhi_harness.zhixu_memory import ZhixuMemoryRetriever
 from qianzhi_harness.gateway import GatewaySettlementPolicy
 from qianzhi_harness.graph import (
     END,
@@ -121,7 +122,7 @@ __all__ = [
     "ArchivedToolResult", "OffloadAccessError", "OffloadBinding", "OffloadError", "OffloadReport",
     "SqliteOffloadStore", "ToolResultOffloadMiddleware",
     "MemoryRetrievalError", "MemoryRetrievalMiddleware", "MemoryRetrievalReport", "MemoryRetriever",
-    "SqliteLexicalMemoryStore", "OpenTelemetryObserver",
+    "SqliteLexicalMemoryStore", "OpenTelemetryObserver", "ZhixuMemoryRetriever",
     "ExecutionLedger", "PostgresExecutionLedger",
     "OperationBinding", "OperationConflict", "OperationDenied", "OperationError", "OperationKey",
     "OperationReceipt", "OperationRecoveryRequired", "SqliteExecutionLedger", "bind_operation", "durable_tool",

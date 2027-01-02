@@ -59,7 +59,7 @@ def test_context_factory_enforces_exact_order_and_one_binding(components):
             create_harness_loop(**args, **bad)
 
 
-def test_requires_strict_projection_and_composed_auxiliary_budget(components):
+def test_requires_strict_projection_and_allows_composed_auxiliary_budget(components):
     _, retrieve, offload, _ = components
     args = {"model": FixtureModel(), "checkpointer": InMemoryAgentStore()}
     for bad in ({"tool_offload": offload}, {"extra_middleware": (retrieve,)}, {"memory_retrieval": retrieve}):
@@ -70,5 +70,4 @@ def test_requires_strict_projection_and_composed_auxiliary_budget(components):
         raise AssertionError("No model dispatch during config validation")
 
     policy = ContextWindowPolicy(4096, 256, semantic_compaction=SemanticCompaction(summarize))
-    with pytest.raises(ValueError, match="auxiliary model budget"):
-        AgentConfig("agent", FixtureModel, context_policy=policy)
+    assert AgentConfig("agent", FixtureModel, context_policy=policy).context_policy is policy

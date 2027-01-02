@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from inspect import isawaitable
 from threading import Lock
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 __all__ = [
@@ -106,6 +106,18 @@ class ModelDispatchHooks:
                 raise TypeError("Model dispatch hooks must be callable")
 
 
+class _ModelBudgetExhausted(RuntimeError):
+    """Local shared logical budget rejected admission before any host hook."""
+
+
+class _ModelCallBudget(Protocol):
+    """Synchronous, invocation-local logical reservation, not billing."""
+
+    def reserve_model(self, *, auxiliary: bool) -> None: ...
+    def start_model(self) -> None: ...
+    def release_model(self) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class _Invocation:
     run_id: str
@@ -113,6 +125,7 @@ class _Invocation:
     parent_invocation_id: str | None
     depth: int
     hooks: ModelDispatchHooks | None
+    model_budget: _ModelCallBudget | None = None
 
     @classmethod
     def root(cls, hooks: ModelDispatchHooks | None) -> _Invocation:
@@ -157,12 +170,20 @@ class _ReceiptScope:
 
 _invocation: ContextVar[_Invocation | None] = ContextVar("qz_model_invocation", default=None)
 _scope: ContextVar[_ReceiptScope | None] = ContextVar("qz_model_dispatch", default=None)
+_semantic_callback: ContextVar[bool] = ContextVar("qz_semantic_callback", default=False)
 
 
 def current_model_dispatch() -> ModelDispatchContext | None:
     """Return coordinates only inside the current trusted model adapter call."""
     scope = _scope.get()
     return scope.current() if scope is not None else None
+
+
+def _reject_semantic_nesting() -> None:
+    """An auxiliary callback must not launch another SDK invocation/budget."""
+    active = current_model_dispatch()
+    if _semantic_callback.get() or (active is not None and active.dispatch_id.startswith("semantic:")):
+        raise RuntimeError("Nested SDK invocation inside semantic model dispatch is not allowed")
 
 
 def report_model_receipt(context: ModelDispatchContext, receipt: ModelReceipt) -> None:
@@ -219,6 +240,7 @@ async def _finish(hooks: ModelDispatchHooks | None, outcome: ModelDispatchOutcom
 async def _invoke_model(
     dispatch_id: str, invoke: Callable[[], Awaitable[Any]], check_abort: Callable[[], None],
 ) -> Any:
+    _reject_semantic_nesting()
     invocation = _invocation.get() or _Invocation.root(None)
     hooks = invocation.hooks
     context = ModelDispatchContext(invocation.run_id, invocation.invocation_id,
@@ -227,8 +249,25 @@ async def _invoke_model(
         entered = False
         reason = None
         receipts = None
-        try:
+        budget = invocation.model_budget
+        reserved = False
+
+        def release_reservation() -> None:
+            nonlocal reserved
+            if reserved:
+                budget.release_model()
+                reserved = False
+
+        # Reserve before invoking any external admission hook. Concurrent
+        # branches cannot both lease the final SDK slot. A local rejection
+        # has no host authorization/terminal receipt to reconcile.
+        if budget is not None:
             check_abort()
+            budget.reserve_model(auxiliary=dispatch_id.startswith("semantic:"))
+            reserved = True
+        try:
+            if budget is None:
+                check_abort()
             if hooks is not None and hooks.authorize is not None:
                 try:
                     allowed = hooks.authorize(context)
@@ -244,21 +283,36 @@ async def _invoke_model(
             scope = _ReceiptScope(context)
             token = _scope.set(scope)
             try:
+                # Consume exactly one shared slot immediately before adapter
+                # entry, whether main or auxiliary. Denied/cancelled-before-entry
+                # reservations do not count as invoked logical calls.
+                if reserved:
+                    budget.start_model()
+                    reserved = False
                 # From this point, arbitrary adapter code may issue a physical
                 # request or multiple requests. Failure is conservatively unknown.
                 entered = True
-                result = await invoke()
+                semantic_token = _semantic_callback.set(True) if dispatch_id.startswith("semantic:") else None
+                try:
+                    result = await invoke()
+                finally:
+                    # Detached asyncio tasks inherit the marker, so they
+                    # cannot launch fresh SDK roots after this receipt closes.
+                    if semantic_token is not None:
+                        _semantic_callback.reset(semantic_token)
             finally:
                 receipts, conflicted = scope.close()
                 _scope.reset(token)
             if conflicted:
                 raise ModelDispatchHookError("Conflicting or excessive model receipt reports; reconcile before retry")
         except asyncio.CancelledError:
+            release_reservation()
             await _finish(hooks, ModelDispatchOutcome(context,
                           "cancelled_unknown" if entered else "not_dispatched",
                           receipts, None if entered else "cancelled"))
             raise
         except Exception:
+            release_reservation()
             await _finish(hooks, ModelDispatchOutcome(context,
                           "failed_unknown" if entered else "not_dispatched",
                           receipts, None if entered else (reason or "admission_error")))
@@ -269,3 +323,5 @@ async def _invoke_model(
             await _finish(hooks, ModelDispatchOutcome(context, "returned", receipts))
             check_abort()
             return result
+        finally:
+            release_reservation()

@@ -431,7 +431,9 @@ class AgentLoop:
         # invocation, including errors and cancellation. Local import avoids
         # a context_window -> engine import cycle.
         from qianzhi_harness.context_window import _semantic_run_scope
+        from qianzhi_harness.dispatch import _reject_semantic_nesting
 
+        _reject_semantic_nesting()
         with _bind_invocation(invocation), _semantic_run_scope():
             emitter, token, node_token = start_observing(event_sink, run_id=invocation.invocation_id)
             abort_token = set_stream_abort_check(abort_signal.check if abort_signal is not None else None)
