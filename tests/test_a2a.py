@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import sqlite3
 import uuid
 from contextlib import asynccontextmanager
 
@@ -23,7 +24,14 @@ from starlette.responses import JSONResponse, RedirectResponse
 from starlette.routing import Route
 
 from qianzhi_harness import AIMessage, ChatModelBase, run_react
-from qianzhi_harness.a2a import A2AClient, A2AError, A2AOutcomeUnknown, A2APeer, create_local_a2a_app
+from qianzhi_harness.a2a import (
+    A2AClient,
+    A2ADurableTaskStore,
+    A2AError,
+    A2AOutcomeUnknown,
+    A2APeer,
+    create_local_a2a_app,
+)
 
 TOKEN_A = "local-test-a-000000000"
 TOKEN_B = "local-test-b-000000000"
@@ -294,6 +302,7 @@ async def test_a2a_task_can_execute_allowed_mcp_tool_in_same_sdk():
     pytest.importorskip("jsonschema")
     import sys
     from pathlib import Path
+
     from qianzhi_harness import Agent, AgentConfig, MCPConnector, MCPServerConfig
 
     executed = []
@@ -336,9 +345,165 @@ async def test_a2a_task_can_execute_allowed_mcp_tool_in_same_sdk():
     async with server(lambda endpoint: create_local_a2a_app(
         endpoint=endpoint, name="local-agent", version="test-1", skill_id="text",
         runner=runner, bearer_principals={TOKEN_A: "alice"},
-    )) as endpoint:
-        async with A2AClient(peer(endpoint)) as client:
-            task = await client.send_text("synthetic-echo")
-            assert task.status.state == proto.TaskState.TASK_STATE_COMPLETED
-            assert task.artifacts[0].parts[0].text == "verified:synthetic-echo"
+    )) as endpoint, A2AClient(peer(endpoint)) as client:
+        task = await client.send_text("synthetic-echo")
+        assert task.status.state == proto.TaskState.TASK_STATE_COMPLETED
+        assert task.artifacts[0].parts[0].text == "verified:synthetic-echo"
     assert executed == ["alice"]
+
+
+async def test_durable_receipt_reopen_and_isolated_scope(tmp_path):
+    db = tmp_path / "receipts.db"
+    secret = b"synthetic-fixture-key-32bytes-long!"
+    rpc = []
+    executions = []
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def runner(principal, text):
+        executions.append((principal, text))
+        if text == "long":
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+        return "fixture-result"
+
+    def factory(endpoint):
+        app = create_local_a2a_app(
+            endpoint=endpoint, name="local-agent", version="test-1", skill_id="text", runner=runner,
+            bearer_principals={TOKEN_A: "alice", TOKEN_B: "bob"},
+        )
+
+        async def counted(scope, receive, send):
+            if scope.get("method") == "POST":
+                rpc.append(True)
+            await app(scope, receive, send)
+
+        return counted
+
+    async with server(factory) as endpoint:
+        store = A2ADurableTaskStore(db, "alice-scope", secret)
+        async with A2AClient(peer(endpoint), task_store=store) as client:
+            completed = await client.send_text("done")
+            long = await client.send_text("long", return_immediately=True)
+            await asyncio.wait_for(started.wait(), 2)
+        assert len(executions) == 2
+        assert len(rpc) == 2
+
+        # All new client/store objects. No task ID, grant or credential loaded from disk.
+        false_profiles = [
+            (peer(endpoint), A2ADurableTaskStore(db, "bob-scope", secret)),
+            (peer(endpoint, TOKEN_B), A2ADurableTaskStore(db, "alice-scope", secret)),
+            (peer(endpoint), A2ADurableTaskStore(db, "alice-scope", b"rotated-fixture-key-32bytes-long!")),
+        ]
+        for other_peer, other_store in false_profiles:
+            async with A2AClient(other_peer, task_store=other_store) as other:
+                with pytest.raises(A2AError, match="not owned"):
+                    await other.get_task(completed.id)
+                with pytest.raises(A2AError, match="not owned"):
+                    await other.cancel_task(long.id)
+        assert len(rpc) == 2
+
+        async with A2AClient(peer(endpoint)) as ephemeral:
+            with pytest.raises(A2AError, match="not owned"):
+                await ephemeral.get_task(completed.id)
+        assert len(rpc) == 2
+
+        async with A2AClient(peer(endpoint), task_store=A2ADurableTaskStore(db, "alice-scope", secret)) as restored:
+            with pytest.raises(A2AError, match="not owned"):
+                await restored.get_task("invented-task")
+            query = await restored.get_task(completed.id)
+            assert query.artifacts[0].parts[0].text == "fixture-result"
+            assert query.context_id == completed.context_id
+            query = await restored.get_task(long.id)
+            assert query.status.state == proto.TaskState.TASK_STATE_WORKING
+            terminal = await restored.cancel_task(long.id)
+            assert terminal.status.state == proto.TaskState.TASK_STATE_CANCELED
+            await asyncio.wait_for(stopped.wait(), 2)
+        assert len(executions) == 2
+        # Two sends, completed query, working query, cancellation preflight, cancel.
+        assert len(rpc) == 6
+
+    with sqlite3.connect(db) as connection:
+        rows = connection.execute(
+            "SELECT binding, task_id, context_id FROM qianzhi_a2a_task_ownership_v1"
+        ).fetchall()
+    assert len(rows) == 2
+    assert {(row[1], row[2]) for row in rows} == {
+        (completed.id, completed.context_id), (long.id, long.context_id)
+    }
+    assert len({row[0] for row in rows}) == 1
+    contents = db.read_bytes()
+    for private in (TOKEN_A.encode(), TOKEN_B.encode(), secret, b"alice-scope", b"bob-scope", b"fixture-result"):
+        assert private not in contents
+
+
+async def test_durable_receipt_conflict_and_storage_failure_stop_without_replay(tmp_path, monkeypatch):
+    db = tmp_path / "receipts.db"
+    secret = b"synthetic-fixture-key-32bytes-long!"
+    executions = []
+    rpc = []
+
+    async def runner(principal, text):
+        executions.append((principal, text))
+        return "fixture-result"
+
+    def factory(endpoint):
+        app = create_local_a2a_app(
+            endpoint=endpoint, name="local-agent", version="test-1", skill_id="text", runner=runner,
+            bearer_principals={TOKEN_A: "alice"},
+        )
+
+        async def counted(scope, receive, send):
+            if scope.get("method") == "POST":
+                rpc.append(True)
+            await app(scope, receive, send)
+
+        return counted
+
+    async with server(factory) as endpoint:
+        store = A2ADurableTaskStore(db, "alice-scope", secret)
+        async with A2AClient(peer(endpoint), task_store=store) as client:
+            task = await client.send_text("done")
+            with pytest.raises(A2AError, match="Conflicting"):
+                await store._record(store._binding(peer(endpoint)), task.id, "other-context")
+            assert (await client.get_task(task.id)).context_id == task.context_id
+            assert len(rpc) == 2
+            with sqlite3.connect(db) as connection:
+                connection.execute(
+                    "UPDATE qianzhi_a2a_task_ownership_v1 SET context_id=? WHERE task_id=?",
+                    ("forged-context", task.id),
+                )
+            with pytest.raises(A2AError, match="ownership lookup failed"):
+                await client.get_task(task.id)
+            with pytest.raises(A2AError, match="ownership lookup failed"):
+                await client.cancel_task(task.id)
+            assert len(rpc) == 2  # invalid MAC blocks even a query
+            # A trusted host with the secret could emit a valid but wrong receipt.
+            # Context mismatch is rejected, including a cancellation preflight.
+            binding = store._binding(peer(endpoint))
+            with sqlite3.connect(db) as connection:
+                connection.execute(
+                    "UPDATE qianzhi_a2a_task_ownership_v1 SET receipt_mac=? WHERE task_id=?",
+                    (store._receipt_mac(binding, task.id, "forged-context"), task.id),
+                )
+            with pytest.raises(A2AError, match="query failed"):
+                await client.get_task(task.id)
+            with pytest.raises(A2AError, match="query failed"):
+                await client.cancel_task(task.id)
+            assert len(rpc) == 4  # cancel preflight only; no cancellation RPC
+
+            async def unavailable(*args):
+                raise OSError("fixture storage unavailable")
+
+            monkeypatch.setattr(A2ADurableTaskStore, "_record", unavailable)
+            with pytest.raises(A2AOutcomeUnknown, match="reconcile before retrying"):
+                await client.send_text("second")
+            assert len(rpc) == 5
+            assert len(executions) == 2
+            monkeypatch.setattr(A2ADurableTaskStore, "_context", unavailable)
+            with pytest.raises(A2AError, match="ownership lookup failed"):
+                await client.cancel_task(task.id)
+            assert len(rpc) == 5  # unreadable receipt never dispatches

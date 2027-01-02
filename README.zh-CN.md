@@ -35,7 +35,7 @@
 - **可选持久执行账本：** SQLite 或 PostgreSQL 原子领取、宿主可信业务操作 ID、回执绑定与未知结果拒绝盲重放（[指南](docs/execution-ledger.zh-CN.md)）。普通工具仍由宿主负责幂等。
 - **官方协议适配**：可选 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)（stdio / Streamable HTTP）及 [A2A Python SDK](https://github.com/a2aproject/a2a-python)（A2A 1.0 一元 JSON-RPC、Agent Card、任务、产物和本地接入服务）。
 
-Harness 是执行与恢复 SDK，不是企业服务端、租户隔离或工具沙箱，也不保证外部副作用恰好执行一次。宿主负责鉴权、授权、预算、资源权限、密钥、幂等与验收。工具能力取决于模型，模型输出不保证确定性。A2A 接入服务仅限单进程本地回环演示，尚不支持持久任务、协议流式/推送和远程附件。宿主若安装 OpenTelemetry 导出器，在导入官方 SDK 前明确配置其观测策略（例如设置 `OTEL_INSTRUMENTATION_A2A_SDK_ENABLED=false` 关闭旧版 tracing）；Harness 不会启动外部导出器。
+Harness 是执行与恢复 SDK，不是企业服务端、租户隔离或工具沙箱，也不保证外部副作用恰好执行一次。宿主负责鉴权、授权、预算、资源权限、密钥、幂等与验收。工具能力取决于模型，模型输出不保证确定性。A2A 接入服务仅限单进程本地回环演示，尚不支持持久任务、协议流式/推送和远程附件。 开发线新增可选宿主作用域 SQLite 客户端任务回执，可重新打开已确认的任务而不重发；它不是远程服务端任务持久化。详见 [A2A 客户端回执](docs/a2a-client-receipts.zh-CN.md)。宿主若安装 OpenTelemetry 导出器，在导入官方 SDK 前明确配置其观测策略（例如设置 `OTEL_INSTRUMENTATION_A2A_SDK_ENABLED=false` 关闭旧版 tracing）；Harness 不会启动外部导出器。
 
 ---
 
