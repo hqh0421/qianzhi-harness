@@ -12,11 +12,11 @@ from uuid import uuid4
 
 from qianzhi_harness.agent import (
     AbortSignal, Agent, AgentBoundaryError, AgentLimits, _Budget, _CheckedAbort,
-    _TaskInput, _check_abort, _execute, _tool_ids, _validate_controls,
+    _HistorySnapshot, _TaskInput, _check_abort, _execute, _snapshot_history, _tool_ids, _validate_controls,
     _validate_name, _validate_tools,
 )
-from qianzhi_harness.dispatch import ModelDispatchHooks, _validate_dispatch_hooks
-from qianzhi_harness.engine import HostTool
+from qianzhi_harness.dispatch import ModelDispatchHooks, _reject_semantic_nesting, _validate_dispatch_hooks
+from qianzhi_harness.engine import BaseMessage, HostTool
 from qianzhi_harness.engine.streaming import (
     reset_reasoning_sink, reset_stream_sink, set_reasoning_sink, set_stream_sink,
 )
@@ -29,12 +29,14 @@ __all__ = ["AgentTask", "ParallelAgentRun", "ParallelAgentResult",
 
 @dataclass(frozen=True)
 class AgentTask:
-    """A host-defined task and exact capability grant, never a model-supplied grant."""
+    """Host-defined task and exact grant; optional completed history is snapshotted."""
 
     task_id: str
     agent: Agent
     prompt: str
     allowed_tools: tuple[HostTool, ...] = ()
+    history: tuple[BaseMessage, ...] = field(default=(), repr=False, compare=False)
+    _history_snapshot: _HistorySnapshot = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _validate_name(self.task_id)
@@ -43,6 +45,9 @@ class AgentTask:
         _TaskInput.model_validate({"task": self.prompt})
         object.__setattr__(self, "allowed_tools", tuple(self.allowed_tools))
         _validate_tools(self.allowed_tools)
+        snapshot = _snapshot_history(self.history)
+        object.__setattr__(self, "_history_snapshot", snapshot)
+        object.__setattr__(self, "history", tuple(snapshot.messages()))
 
 
 @dataclass(frozen=True)
@@ -129,6 +134,7 @@ class ParallelAgentRun:
         return self._id
 
     async def run(self) -> ParallelAgentResult:
+        _reject_semantic_nesting()
         if self._used:
             raise AgentBoundaryError("ParallelAgentRun is single-use")
         object.__setattr__(self, "_used", True)
@@ -163,7 +169,7 @@ class ParallelAgentRun:
                 output = await _execute(
                     task.agent, task.prompt, budget, 1, _tool_ids(task.allowed_tools), invocation_id,
                     parent_id=self._id, observer=observer, abort_signal=batch,
-                    root_id=self._id, dispatch_hooks=self.dispatch_hooks,
+                    root_id=self._id, dispatch_hooks=self.dispatch_hooks, history=task._history_snapshot,
                 )
                 batch.check()
                 return ParallelTaskResult(task.task_id, invocation_id, output)

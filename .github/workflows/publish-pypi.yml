@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Exact reviewed release version (without v)
+        description: Exact reviewed stable release version (without v or prerelease suffix)
         required: true
         type: string
       wheel_sha256:
@@ -46,7 +46,7 @@ jobs:
           SDIST_SHA: ${{ inputs.sdist_sha256 }}
         run: |
           set -euo pipefail
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.dev[0-9]+|rc[0-9]+)?$ ]]
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$WHEEL_SHA" =~ ^[0-9a-f]{64}$ && "$SDIST_SHA" =~ ^[0-9a-f]{64}$ ]]
           test "$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')" = "$VERSION"
           test "$(git cat-file -t "refs/tags/v$VERSION")" = tag

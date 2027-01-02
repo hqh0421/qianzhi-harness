@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from inspect import isawaitable, iscoroutine, iscoroutinefunction
 from types import MappingProxyType
@@ -19,11 +19,11 @@ from uuid import uuid4
 
 from qianzhi_harness.agent import (
     AbortSignal, Agent, AgentBoundaryError, AgentLimits, _Budget, _CheckedAbort,
-    _MAX_TEXT, _TaskInput, _check_abort, _execute, _tool_ids, _validate_controls,
+    _EMPTY_HISTORY, _HistorySnapshot, _MAX_TEXT, _TaskInput, _check_abort, _execute, _snapshot_history, _tool_ids, _validate_controls,
     _validate_name, _validate_tools,
 )
-from qianzhi_harness.dispatch import ModelDispatchHooks, _mask_dispatch, _validate_dispatch_hooks
-from qianzhi_harness.engine import HostTool
+from qianzhi_harness.dispatch import ModelDispatchHooks, _mask_dispatch, _reject_semantic_nesting, _validate_dispatch_hooks
+from qianzhi_harness.engine import BaseMessage, HostTool
 from qianzhi_harness.engine.streaming import (
     reset_reasoning_sink, reset_stream_sink, set_reasoning_sink, set_stream_sink,
 )
@@ -128,6 +128,8 @@ class HandoffRun:
     HandoffDecision. It cannot change configured routes or tool grants.
     A selector is ordinary trusted Python code, not a sandbox. No hidden
     transcript, approval, system prompt, reasoning or tool state is inherited.
+    An optional host history_by_target snapshot is explicit per participant,
+    not a transcript carried from a previous hop.
     """
 
     targets: tuple[HandoffTarget, ...]
@@ -139,6 +141,8 @@ class HandoffRun:
     event_sink: EventSink | None = field(default=None, repr=False)
     abort_signal: AbortSignal | None = field(default=None, repr=False)
     dispatch_hooks: ModelDispatchHooks | None = field(default=None, repr=False)
+    history_by_target: Mapping[str, Sequence[BaseMessage]] | None = field(default=None, repr=False, compare=False)
+    _history_snapshots: Mapping[str, _HistorySnapshot] = field(init=False, repr=False, compare=False)
     _used: bool = field(default=False, init=False, repr=False, compare=False)
     _id: str = field(default_factory=lambda: uuid4().hex, init=False, repr=False)
 
@@ -168,6 +172,16 @@ class HandoffRun:
                 raise ValueError("Duplicate route destination")
             edges[name] = values
         object.__setattr__(self, "routes", MappingProxyType(edges))
+        snapshots: dict[str, _HistorySnapshot] = {}
+        if self.history_by_target is not None:
+            if (not isinstance(self.history_by_target, Mapping)
+                    or any(type(name) is not str or name not in names for name in self.history_by_target)):
+                raise ValueError("History requires explicit known handoff target IDs")
+            snapshots = {name: _snapshot_history(history) for name, history in self.history_by_target.items()}
+        object.__setattr__(self, "_history_snapshots", MappingProxyType(snapshots))
+        object.__setattr__(self, "history_by_target", MappingProxyType({
+            name: tuple(snapshot.messages()) for name, snapshot in snapshots.items()
+        }))
         if self.selector is not None and (not callable(self.selector) or iscoroutinefunction(self.selector)):
             raise TypeError("selector must be synchronous")
         _validate_controls(self.event_sink, self.abort_signal)
@@ -191,6 +205,7 @@ class HandoffRun:
         return HandoffDecision(result.next_target, result.message)
 
     async def run(self, prompt: str) -> HandoffResult:
+        _reject_semantic_nesting()
         if self._used:
             raise AgentBoundaryError("HandoffRun is single-use")
         object.__setattr__(self, "_used", True)
@@ -237,6 +252,7 @@ class HandoffRun:
                         target.agent, message, budget, 1, _tool_ids(target.allowed_tools), invocation_id,
                         parent_id=self._id, observer=observer, abort_signal=signal,
                         root_id=self._id, dispatch_hooks=self.dispatch_hooks,
+                        history=self._history_snapshots.get(target_id, _EMPTY_HISTORY),
                     )
                 except asyncio.CancelledError:
                     raise

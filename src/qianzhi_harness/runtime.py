@@ -17,6 +17,8 @@ from qianzhi_harness.dispatch import _mask_dispatch
 from qianzhi_harness.context_window import (
     ContextWindowMiddleware, ContextWindowPolicy, ContextWindowReport, ScopedMemory,
 )
+from qianzhi_harness.context_offload import ToolResultOffloadMiddleware
+from qianzhi_harness.memory_retrieval import MemoryRetrievalMiddleware
 from qianzhi_harness.gateway import GatewaySettlementPolicy
 from qianzhi_harness.engine import (
     AgentLoop,
@@ -857,8 +859,36 @@ def create_harness_loop(
     context_policy: ContextWindowPolicy | None = None,
     scoped_memory: ScopedMemory | None = None,
     context_report_sink: Callable[[ContextWindowReport], None] | None = None,
+    tool_offload: ToolResultOffloadMiddleware | None = None,
+    memory_retrieval: MemoryRetrievalMiddleware | None = None,
 ) -> AgentLoop:
-    """Assemble the canonical 5-layer Qianzhi Harness stack and return an executable AgentLoop."""
+    """Assemble the canonical 5-layer Qianzhi Harness stack and return an executable AgentLoop.
+
+    Context components are opt-in and bound to a host-selected thread. The
+    canonical factory always offloads before retrieval and runs the final
+    strict context guard after both. These components also accept legacy
+    explicit extra_middleware installation, with the same safety checks.
+    """
+    if tool_offload is not None and type(tool_offload) is not ToolResultOffloadMiddleware:
+        raise TypeError("Expected ToolResultOffloadMiddleware")
+    if memory_retrieval is not None and type(memory_retrieval) is not MemoryRetrievalMiddleware:
+        raise TypeError("Expected MemoryRetrievalMiddleware")
+    offload_layers = tuple(m for m in extra_middleware if isinstance(m, ToolResultOffloadMiddleware))
+    retrieval_layers = tuple(m for m in extra_middleware if isinstance(m, MemoryRetrievalMiddleware))
+    if len(offload_layers) + int(tool_offload is not None) > 1 or len(retrieval_layers) + int(memory_retrieval is not None) > 1:
+        raise ValueError("Duplicate context offload or memory retrieval middleware")
+    tool_offload = tool_offload or (offload_layers[0] if offload_layers else None)
+    memory_retrieval = memory_retrieval or (retrieval_layers[0] if retrieval_layers else None)
+    extra_middleware = tuple(m for m in extra_middleware
+                             if not isinstance(m, (ToolResultOffloadMiddleware, MemoryRetrievalMiddleware)))
+    if (tool_offload is not None or memory_retrieval is not None) and context_policy is None:
+        raise ValueError("Offload and memory retrieval require explicit strict context_policy")
+    if memory_retrieval is not None and scoped_memory is not None:
+        raise ValueError("Choose scoped bulk memory or query retrieval, not both")
+    if tool_offload is not None:
+        memory_binding = memory_retrieval.binding if memory_retrieval is not None else scoped_memory
+        if memory_binding is not None and tool_offload.binding.thread_id != memory_binding.thread_id:
+            raise ValueError("Context components must share the same host thread binding")
     p = resolve_profile(profile)
     strict_context = None
     if context_policy is not None:
@@ -887,6 +917,10 @@ def create_harness_loop(
     if p.max_visible_tools is not None:
         middleware.append(ToolBudgetCapMiddleware(max_visible_tools=p.max_visible_tools))
     middleware.extend(extra_middleware)
+    if tool_offload is not None:
+        middleware.append(tool_offload)
+    if memory_retrieval is not None:
+        middleware.append(memory_retrieval)
     stack = build_harness_stack(hooks=hooks, middleware=middleware)
     return build_agent_loop(
         model=model,
