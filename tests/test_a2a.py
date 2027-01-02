@@ -207,12 +207,15 @@ async def test_no_leak_of_credential_on_bad_card_and_redirect(monkeypatch):
 
 async def test_timeout_never_replays_send():
     submitted = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
     finished = asyncio.Event()
 
     async def runner(principal, text):
         nonlocal submitted
         submitted += 1
-        await asyncio.sleep(0.15)
+        started.set()
+        await release.wait()
         finished.set()
         return "late"
 
@@ -222,10 +225,22 @@ async def test_timeout_never_replays_send():
             bearer_principals={TOKEN_A: "alice"},
         )
 
-    async with server(factory) as endpoint, A2AClient(peer(endpoint, timeout_s=0.05)) as client:
-        with pytest.raises(A2AOutcomeUnknown, match="reconcile"):
-            await client.send_text("delayed")
-        await asyncio.wait_for(finished.wait(), 2)
+    # Discovery and send use the same configured timeout. Allow discovery time
+    # on a loaded CI/desktop instead of requiring a 50 ms Windows round-trip;
+    # hold the runner until the send really times out, so no timing guess can
+    # turn this into a completed request or a discovery-only failure.
+    async with server(factory) as endpoint, A2AClient(peer(endpoint, timeout_s=1.0)) as client:
+        pending = asyncio.create_task(client.send_text("delayed"))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            with pytest.raises(A2AOutcomeUnknown, match="reconcile"):
+                await pending
+        finally:
+            release.set()
+            if not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+        await asyncio.wait_for(finished.wait(), 5)
     assert submitted == 1
 
 
