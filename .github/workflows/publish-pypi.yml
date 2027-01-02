@@ -26,12 +26,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          base=https://github.com/hqh0421/qianzhi-harness/releases/download/v0.4.0.dev8
-          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' "$base/qianzhi_harness-0.4.0.dev8-py3-none-any.whl" -o dist/qianzhi_harness-0.4.0.dev8-py3-none-any.whl
-          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' "$base/qianzhi_harness-0.4.0.dev8.tar.gz" -o dist/qianzhi_harness-0.4.0.dev8.tar.gz
+          base=https://github.com/hqh0421/qianzhi-harness/releases/download/v0.4.0.dev9
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' "$base/qianzhi_harness-0.4.0.dev9-py3-none-any.whl" -o dist/qianzhi_harness-0.4.0.dev9-py3-none-any.whl
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' "$base/qianzhi_harness-0.4.0.dev9.tar.gz" -o dist/qianzhi_harness-0.4.0.dev9.tar.gz
           printf '%s\n' \
-            'cb2fa626ac26a56c1d9a8b285d0c1d1b4b0fb1fc19c140d21d3a9ba79e108acb  dist/qianzhi_harness-0.4.0.dev8-py3-none-any.whl' \
-            '3736659f413b30c2734c82096c27c8646f4bb850bb5f4db017819eaaa9f72b9f  dist/qianzhi_harness-0.4.0.dev8.tar.gz' | sha256sum -c -
+            '32b918a63337062b90acd5d2b10119fa57319c0185316fc02ad753f6e18bfdbc  dist/qianzhi_harness-0.4.0.dev9-py3-none-any.whl' \
+            '77abb6059e3fb9d3e6b1cae1e8eab2c38090d7f26e3be86f2a9d9d1642765a77  dist/qianzhi_harness-0.4.0.dev9.tar.gz' | sha256sum -c -
       - name: Publish through PyPI Trusted Publishing
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:

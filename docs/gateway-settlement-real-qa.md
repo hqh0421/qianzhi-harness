@@ -66,3 +66,7 @@ additional POSTs. Product bridge and gateway contract tests: 131 passed.
 
 No mainline, production deployment, GitHub release or PyPI publication was
 made as part of this acceptance.
+
+## Release packaging
+
+The release package refreshes the README version label in wheel metadata. All 39 SDK source files and the license were checked byte-for-byte against the actual accepted wheel; only METADATA (the README version label) and RECORD differ. The sdist carries the identical SDK files. Release SHA-256: wheel `32b918a63337062b90acd5d2b10119fa57319c0185316fc02ad753f6e18bfdbc`, sdist `77abb6059e3fb9d3e6b1cae1e8eab2c38090d7f26e3be86f2a9d9d1642765a77`.
