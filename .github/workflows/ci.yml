@@ -43,6 +43,8 @@ jobs:
           python examples/quickstart.py
           python examples/approval_resume.py
           python examples/durable_tool.py
+          python examples/parallel_tasks.py
+          python examples/durable_multi_agent.py
       - name: Run official protocol adapters (local only)
         if: matrix.extras == 'dev,all'
         run: |

@@ -2,6 +2,19 @@ name: Publish verified SDK release to PyPI
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: Exact reviewed release version (without v)
+        required: true
+        type: string
+      wheel_sha256:
+        description: SHA256 of the accepted wheel
+        required: true
+        type: string
+      sdist_sha256:
+        description: SHA256 of the accepted source archive
+        required: true
+        type: string
 
 permissions: {}
 
@@ -21,17 +34,30 @@ jobs:
       contents: read
       id-token: write
     steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - name: Retrieve and verify exact accepted release assets
         shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          WHEEL_SHA: ${{ inputs.wheel_sha256 }}
+          SDIST_SHA: ${{ inputs.sdist_sha256 }}
         run: |
           set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.dev[0-9]+|rc[0-9]+)?$ ]]
+          [[ "$WHEEL_SHA" =~ ^[0-9a-f]{64}$ && "$SDIST_SHA" =~ ^[0-9a-f]{64}$ ]]
+          test "$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')" = "$VERSION"
+          test "$(git cat-file -t "refs/tags/v$VERSION")" = tag
+          test "$(git rev-parse "refs/tags/v$VERSION^{commit}")" = "$GITHUB_SHA"
           mkdir -p dist
-          base=https://github.com/hqh0421/qianzhi-harness/releases/download/v0.4.0.dev9
-          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' "$base/qianzhi_harness-0.4.0.dev9-py3-none-any.whl" -o dist/qianzhi_harness-0.4.0.dev9-py3-none-any.whl
-          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' "$base/qianzhi_harness-0.4.0.dev9.tar.gz" -o dist/qianzhi_harness-0.4.0.dev9.tar.gz
-          printf '%s\n' \
-            '32b918a63337062b90acd5d2b10119fa57319c0185316fc02ad753f6e18bfdbc  dist/qianzhi_harness-0.4.0.dev9-py3-none-any.whl' \
-            '77abb6059e3fb9d3e6b1cae1e8eab2c38090d7f26e3be86f2a9d9d1642765a77  dist/qianzhi_harness-0.4.0.dev9.tar.gz' | sha256sum -c -
+          wheel="qianzhi_harness-$VERSION-py3-none-any.whl"
+          sdist="qianzhi_harness-$VERSION.tar.gz"
+          base="https://github.com/hqh0421/qianzhi-harness/releases/download/v$VERSION"
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' "$base/$wheel" -o "dist/$wheel"
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' "$base/$sdist" -o "dist/$sdist"
+          printf '%s  %s\n' "$WHEEL_SHA" "dist/$wheel" "$SDIST_SHA" "dist/$sdist" | sha256sum -c -
       - name: Publish through PyPI Trusted Publishing
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:

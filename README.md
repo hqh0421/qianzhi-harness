@@ -4,7 +4,7 @@
 
 > **An embeddable Python agent runtime and harness SDK.**
 
-`v0.4.0.dev10` · Development candidate · Python 3.11+ · [Apache-2.0](LICENSE)
+`v0.4.0` · Release · Python 3.11+ · [Apache-2.0](LICENSE)
 
 qianzhi-harness extracts the execution core from the [Qianzhi](https://github.com/hqh0421/qianzhi) AgentOS platform. Designed for lightweight, ordered, in-process execution. Its core depends on pydantic, httpx and aiosqlite, plus the typing-extensions backport on Python 3.11. Build agents with explicit orchestration and recovery primitives against Ollama, OpenAI-compatible endpoints or a custom model adapter without deploying PostgreSQL, Redis or a heavyweight orchestration service.
 
@@ -26,7 +26,8 @@ qianzhi-harness extracts the execution core from the [Qianzhi](https://github.co
 - **Four execution patterns:** `run_react`, `run_plan_and_execute`, and `run_structured_step` use the loop; `run_verify_refine` separately orchestrates caller-provided generation and verification callbacks.
 
 - **High-code Agent composition:** explicit Agent configuration and bounded, sequential delegation with isolated child context and host-granted tool capabilities. Optional host-planned bounded parallel tasks with shared logical call budgets, cancellation and ordered all-success join ([guide](docs/parallel-agent-tasks.md)).
-- **State graph and recovery:** explicit nodes, conditional routing and SQLite checkpoints. A node whose result is unknown after dispatch is not automatically replayed.
+- **State graph and recovery:** explicit nodes, conditional routing, bounded parallel state reducers and SQLite checkpoints; dispatched stages with an unknown outcome are not automatically replayed.
+- **Dynamic Agent handoff and context:** allowlisted routes, shared logical budgets, isolated invocation context, opt-in model window constraints, and thread-bound host memory. See the [durable multi-agent guide](docs/durable-multi-agent.md).
 - **Unified toolkit and event stream:** normalized tool arguments, explicit registration and host policies; optional OpenAI-compatible SSE model streaming, tool-fragment aggregation and content-free lifecycle events.
 - **Strict approval recovery:** exact pending approval tokens, atomic staged decisions and no blind claimed-round replay ([guide](docs/approval-recovery.md)); SQLite, in-memory and optional PostgreSQL stores.
 - **Optional durable tool ledger:** SQLite or PostgreSQL atomic claims, host-owned operation IDs, bound receipts and fail-closed reconciliation ([guide](docs/execution-ledger.md)). Plain tools still require host-managed idempotency.
@@ -54,6 +55,7 @@ The SDK supplies execution and recovery primitives, not an enterprise service, t
 | guardrails.py | GuardrailMiddleware, GuardrailVerdict, TripwireTriggered (raise and abort_message short-circuit modes) |
 | `agent.py`, `graph.py` | Agent composition, bounded explicit state graphs, local checkpointing |
 | `parallel.py` | Host-planned bounded fork/join with shared logical budgets and cancellation |
+| `handoff.py`, `context_window.py` | Dynamic handoff, opt-in context-window guard and scoped host memory |
 | `toolkit.py`, `events.py` | Function adapters, validation, registry and opt-in lifecycle events |
 | `mcp.py`, `a2a.py` | Optional official MCP and A2A protocol adapters |
 | patterns.py | Four standard patterns: run_react, run_plan_and_execute (RequiredPlanMiddleware / DeferredToolMiddleware), run_structured_step (OutputSchemaMiddleware / extract_structured_output), run_verify_refine (VerifyVerdict / VerifyRefineResult) |
@@ -65,6 +67,9 @@ The SDK supplies execution and recovery primitives, not an enterprise service, t
 Requires **Python 3.11+**.
 
 ```powershell
+# Install from PyPI
+python -m pip install qianzhi-harness==0.4.0
+
 # Install from GitHub
 python -m pip install git+https://github.com/hqh0421/qianzhi-harness.git
 
@@ -84,13 +89,14 @@ python -m pip install ".[all]"
 
 ## Run standalone examples
 
-From the candidate checkout, after installation:
+From the repository checkout, after installation:
 
 ```bash
 python examples/quickstart.py        # synthetic model + Python tool + SQLite
 python examples/mcp_connect.py       # requires [mcp]; real local stdio
 python examples/a2a_loopback.py      # requires [a2a]; real local A2A 1.0
-python examples/parallel_tasks.py     # synthetic parallel tasks, no external provider
+python examples/parallel_tasks.py     # bounded Agent parallel tasks
+python examples/durable_multi_agent.py # persistent graph + dynamic handoff + tool + context
 ```
 
 These examples require no external provider or credential. They verify runtime/protocol behavior using synthetic inputs. They do not evaluate real-model reasoning or production-scale reliability.
@@ -217,7 +223,7 @@ A verifier can return `VerifyVerdict(ok=False, stop_reason="budget_denied")` to 
 
 ## Observing and cancelling composed Agents
 
-The development candidate adds explicit metadata-only observation to the existing `Agent.run` and `Agent.new_run` entry points:
+The SDK includes explicit metadata-only observation to the existing `Agent.run` and `Agent.new_run` entry points:
 
 ```python
 import asyncio
@@ -282,7 +288,7 @@ model = OpenAICompatibleChatModel(
 
 The synchronous host factory is evaluated once per logical model invocation, outside the provider receipt-reporting capability and the same identifier is retained for any permitted pre-dispatch retry; a subsequent invocation asks the factory for a new identifier. Hosts requiring durable reconciliation should allocate and record their own identifier before dispatch. This sends `Idempotency-Key`, not a universal provider-side exactly-once guarantee. `max_output_tokens` is optional and translates to OpenAI-compatible `max_tokens`; the SDK does not invent a new default limit. Explicit invalid/truncated non-stream terminals raise `ModelResponseError` without releasing partial tool calls; requiring a finish reason also rejects omitted terminals. Complete, internally consistent reported usage is retained, otherwise usage is unknown rather than fabricated zero. Where present, the non-secret key is available in response or error metadata (HTTPX failures retain it in the request headers) for host reconciliation. A receipt/settlement must still be verified by the host.
 
-## Trusted host model dispatch (development candidate)
+## Trusted host model dispatch
 
 A run may explicitly install required host admission and terminal hooks on the existing logical model-call boundary; there is no second execution loop or implied billing engine.
 

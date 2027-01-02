@@ -507,6 +507,12 @@ class AgentLoop:
         * ``None`` —— 失败重试：按最近快照的 ``next_step`` 重放，不注入决定。
         """
         thread_id = (config or {}).get("configurable", {}).get("thread_id")
+        # Scoped memory binds the host thread before checkpoint access,
+        # including retries and approval resume.
+        for item in self.middleware:
+            validate_thread_id = getattr(item, "_validate_run_thread_id", None)
+            if validate_thread_id is not None:
+                validate_thread_id(thread_id)
         store = self.checkpointer
         step_fuse = int((config or {}).get("recursion_limit") or self.DEFAULT_STEP_FUSE)
 

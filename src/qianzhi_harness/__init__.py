@@ -7,6 +7,11 @@ from qianzhi_harness.dispatch import (
     ModelDispatchOutcome, ModelReceipt, current_model_dispatch, report_model_receipt,
 )
 from qianzhi_harness.events import AgentRunEvent, EventSink, EventType, RunEvent
+from qianzhi_harness.context_window import (
+    ContextWindowError, ContextWindowExceeded, ContextWindowMiddleware, ContextWindowPlan,
+    ContextWindowPolicy, ContextWindowReport, MemoryRecord, MemoryScope, MemoryScopeError,
+    MemoryStore, ScopedMemory, SqliteMemoryStore, TokenEstimator,
+)
 from qianzhi_harness.gateway import GatewaySettlementPolicy
 from qianzhi_harness.graph import (
     END,
@@ -16,12 +21,15 @@ from qianzhi_harness.graph import (
     GraphConflictError,
     GraphError,
     GraphRecoveryRequired,
+    GraphJoinError,
+    ParallelStage,
     GraphStore,
     InMemoryGraphStore,
     SqliteGraphStore,
     StateGraph,
 )
 from qianzhi_harness.parallel import AgentTask, ParallelAgentError, ParallelAgentResult, ParallelAgentRun, ParallelTaskResult
+from qianzhi_harness.handoff import HandoffDecision, HandoffError, HandoffResult, HandoffRun, HandoffStep, HandoffTarget
 from qianzhi_harness.ledger import (
     ExecutionLedger, OperationBinding, OperationConflict, OperationDenied, OperationError, OperationKey,
     OperationReceipt, OperationRecoveryRequired, SqliteExecutionLedger, bind_operation, durable_tool,
@@ -84,7 +92,7 @@ from qianzhi_harness.profiles import (
 from qianzhi_harness.runtime import BudgetGuardMiddleware, ModelStreamError, ModelResponseError, OpenAICompatibleChatModel, create_harness_loop
 from qianzhi_harness.sqlite_store import SqliteAgentStore
 
-__version__ = "0.4.0.dev10"
+__version__ = "0.4.0"
 
 __all__ = [
     "__version__",
@@ -93,6 +101,11 @@ __all__ = [
     "AgentTask", "ParallelAgentError", "ParallelAgentResult", "ParallelAgentRun", "ParallelTaskResult",
     "ConditionalRoute", "END", "GraphBudgetExceeded", "GraphCheckpoint", "GraphConflictError", "GraphError",
     "GraphRecoveryRequired", "GraphStore", "InMemoryGraphStore", "SqliteGraphStore", "StateGraph",
+    "GraphJoinError", "ParallelStage",
+    "HandoffDecision", "HandoffError", "HandoffResult", "HandoffRun", "HandoffStep", "HandoffTarget",
+    "ContextWindowError", "ContextWindowExceeded", "ContextWindowMiddleware", "ContextWindowPlan",
+    "ContextWindowPolicy", "ContextWindowReport", "MemoryRecord", "MemoryScope", "MemoryScopeError",
+    "MemoryStore", "ScopedMemory", "SqliteMemoryStore", "TokenEstimator",
     "ExecutionLedger", "PostgresExecutionLedger",
     "OperationBinding", "OperationConflict", "OperationDenied", "OperationError", "OperationKey",
     "OperationReceipt", "OperationRecoveryRequired", "SqliteExecutionLedger", "bind_operation", "durable_tool",

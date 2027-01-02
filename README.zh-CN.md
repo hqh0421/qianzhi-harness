@@ -4,7 +4,7 @@
 
 > **轻量、可嵌入的 Python Agent 运行时与 Harness SDK。**
 
-`v0.4.0.dev10` · 开发候选 · Python 3.11+ · [Apache-2.0](LICENSE)
+`v0.4.0` · 正式版本 · Python 3.11+ · [Apache-2.0](LICENSE)
 
 
 `qianzhi-harness` 抽离自千智（[Qianzhi](https://github.com/hqh0421/qianzhi)）AgentOS 平台的执行内核，专注于**轻量、有序执行与进程内集成**：无需部署 PostgreSQL、Redis 或重型服务编排，核心依赖 `pydantic`、`httpx` 与 `aiosqlite`（Python 3.11 另需 `typing-extensions` 类型兼容包），即可直连 Ollama、OpenAI 兼容端点或自定义模型适配器，构建具备明确执行与恢复原语的 Agent 应用。
@@ -27,7 +27,8 @@
 - **四大标准执行范式**：`run_react`、`run_plan_and_execute`、`run_structured_step` 使用统一循环内核；`run_verify_refine` 独立编排宿主传入的生成与校验回调。
 
 - **高代码 Agent 组合**：显式 Agent 配置、有界顺序委托、子 Agent 上下文隔离和宿主授予的工具权限。 可选的宿主计划有界并行任务，共享逻辑调用预算，取消与全成功按序汇聚 ([指南](docs/parallel-agent-tasks.zh-CN.md))。
-- **状态图与安全恢复**：显式节点、条件路由、SQLite 检查点；已派发但未确认的节点不会自动重放。
+- **状态图及安全恢复：** 显式节点、条件路由、有界并行状态归约及 SQLite 检查点，已派发未提交结果的阶段禁止自动重放。
+- **动态 Agent 交接与上下文：** 宿主许可的路由和共享逻辑预算，独立调用上下文、可选模型窗口约束与按线程绑定的宿主记忆。参见[多智能体工作流](docs/durable-multi-agent.zh-CN.md)。
 - **统一工具与运行事件**：参数规范化、显式注册、宿主策略，可选 OpenAI 兼容 SSE 模型流、工具参数分片聚合及无正文生命周期事件。
 - **严格审批恢复：** 精确待决令牌、原子分批决定，已领取的审批不盲重放（[指南](docs/approval-recovery.zh-CN.md)）；支持 SQLite、内存和可选 PostgreSQL 存储。
 - **可选持久执行账本：** SQLite 或 PostgreSQL 原子领取、宿主可信业务操作 ID、回执绑定与未知结果拒绝盲重放（[指南](docs/execution-ledger.zh-CN.md)）。普通工具仍由宿主负责幂等。
@@ -54,7 +55,8 @@ Harness 是执行与恢复 SDK，不是企业服务端、租户隔离或工具�
 | `profiles.py` | 三档模型配置：`ConstraintProfile`、`ProfileConfig`、`ToolBudgetCapMiddleware`、`infer_profile_from_model`、`resolve_profile` |
 | `guardrails.py` | `GuardrailMiddleware`、`GuardrailVerdict`、`TripwireTriggered`（支持 `raise` 与 `abort_message` 短路熔断） |
 | `agent.py` / `graph.py` | Agent 组合、有界显式状态图、本地检查点 |
-| `parallel.py` | 宿主计划有界并行执行、共享逻辑调用预算与取消汇聚 |
+| `parallel.py` | 宿主计划有界并发执行、共享逻辑调用预算和取消 |
+| `handoff.py`, `context_window.py` | 动态交接、可选上下文窗口约束及绑定宿主记忆 |
 | `toolkit.py` / `events.py` | 函数适配、校验、注册与生命周期事件 |
 | `mcp.py` / `a2a.py` | 可选官方 MCP 与 A2A 协议适配 |
 | `patterns.py` | 四大标准范式：`run_react`、`run_plan_and_execute`（`RequiredPlanMiddleware`）；`DeferredToolMiddleware` 为可选组件、`run_structured_step`（`OutputSchemaMiddleware` / `extract_structured_output`）、`run_verify_refine`（`VerifyVerdict` / `VerifyRefineResult`） |
@@ -66,6 +68,9 @@ Harness 是执行与恢复 SDK，不是企业服务端、租户隔离或工具�
 需要 **Python 3.11+**。
 
 ```powershell
+# 从 PyPI 安装
+python -m pip install qianzhi-harness==0.4.0
+
 # 从 GitHub 安装
 python -m pip install git+https://github.com/hqh0421/qianzhi-harness.git
 
@@ -85,13 +90,14 @@ python -m pip install ".[all]"
 
 ## 独立可运行示例
 
-从候选仓库检出并安装后运行：
+从仓库检出并安装后运行：
 
 ```bash
 python examples/quickstart.py        # 合成模型 + Python 工具 + SQLite
 python examples/mcp_connect.py       # 需 [mcp]，真实本地 stdio
 python examples/a2a_loopback.py      # 需 [a2a]，真实本地 A2A 1.0
-python examples/parallel_tasks.py     # synthetic parallel tasks, no external provider
+python examples/parallel_tasks.py     # bounded Agent parallel tasks
+python examples/durable_multi_agent.py # persistent graph + dynamic handoff + tool + context
 ```
 
 示例无需外部模型或真实凭证，使用合成输入验证本 SDK 的运行与协议行为，不代表真实模型推理质量或生产规模可靠性。
@@ -218,7 +224,7 @@ print(result.ok, result.output)
 
 ## Agent 组合的观测与取消
 
-本开发候选为既有 `Agent.run` 与 `Agent.new_run` 增加显式、仅元数据观测：
+SDK 为既有 `Agent.run` 与 `Agent.new_run` 增加显式、仅元数据观测：
 
 ```python
 import asyncio
@@ -283,7 +289,7 @@ model = OpenAICompatibleChatModel(
 
 每次逻辑模型调用只在供应商回执报告权限之外调用一次同步宿主标识工厂；允许的派发前重试沿用原标识，后续新调用向工厂申请新标识。需要持久对账时宿主应在派发前分配并记录自己的标识。这只发送 `Idempotency-Key`，不保证供应商普遍支持 exactly-once。`max_output_tokens` 可选，映射 OpenAI 兼容的 `max_tokens`，SDK 不擅自设置统一上限。显式非法或截断的非流式终态抛出 `ModelResponseError`，不会释放部分工具调用；开启严格终态后，缺少 finish_reason 也会拒绝。仅保留完整且自洽的供应商报告用量，否则保持未知而非补零。非密钥请求标识可从对应响应或异常元数据获取（HTTPX 异常可查询原请求头）；真实回执和结算仍须宿主核验。
 
-## 宿主可信模型派发（开发候选）
+## 宿主可信模型派发
 
 在既有逻辑模型调用边界，可按单次运行显式安装必须成功的宿主准入与终态回调；没有新增第二执行循环，也不是内置计费引擎。
 

@@ -30,6 +30,7 @@ from qianzhi_harness.engine.streaming import (
 from qianzhi_harness.dispatch import ModelDispatchHooks, _Invocation, _mask_dispatch, _validate_dispatch_hooks
 from qianzhi_harness.events import EventSink, EventType, RunEvent, _Emitter, start_observing, stop_observing
 from qianzhi_harness.runtime import create_harness_loop
+from qianzhi_harness.context_window import ContextWindowPolicy
 
 __all__ = ["Agent", "AgentConfig", "AgentLimits", "AgentResult", "AgentRun", "AgentDelegation", "AgentBoundaryError", "AbortSignal"]
 
@@ -113,9 +114,12 @@ class AgentConfig:
     system_prompt: str = ""
     tools: tuple[HostTool, ...] = ()
     delegates: tuple[AgentDelegation, ...] = ()
+    context_policy: ContextWindowPolicy | None = None
 
     def __post_init__(self) -> None:
         _validate_name(self.name)
+        if self.context_policy is not None and type(self.context_policy) is not ContextWindowPolicy:
+            raise TypeError("Expected ContextWindowPolicy")
         if not callable(self.model_factory) or not isinstance(self.system_prompt, str):
             raise TypeError("Expected model factory and text system prompt")
         object.__setattr__(self, "tools", tuple(self.tools))
@@ -268,14 +272,15 @@ class AgentRun:
 class _BoundModel(ChatModelBase):
     """Count SDK model dispatches and validate a single tool call pre-dispatch."""
 
-    def __init__(self, model, budget, names, seen):
+    def __init__(self, model, budget, names, seen, *, ceiling=None):
         self.model, self.budget, self.names, self.seen = model, budget, names, seen
+        self.ceiling = names if ceiling is None else ceiling
 
     def bind_tools(self, tools):
         names = frozenset(t.name for t in tools)
-        if not names <= self.names:
+        if not names <= self.ceiling:
             raise AgentBoundaryError("Tool visibility exceeds configured scope")
-        return _BoundModel(self.model.bind_tools(tools), self.budget, names, self.seen)
+        return _BoundModel(self.model.bind_tools(tools), self.budget, names, self.seen, ceiling=self.ceiling)
 
     async def ainvoke(self, messages):
         self.budget.model()
@@ -432,6 +437,8 @@ async def _execute_inner(
     model = cfg.model_factory()
     if not isinstance(model, ChatModelBase):
         raise TypeError("model_factory must return ChatModelBase")
+    if cfg.context_policy is not None:
+        cfg.context_policy.validate_model_output_limit(model)
     # Force empty binding even when AgentLoop would skip it, so pre-bound
     # adapters cannot retain an undisclosed parent tool set.
     wrapped = _BoundModel(model.bind_tools(()), budget, frozenset(t.name for t in tools), set())
@@ -439,6 +446,7 @@ async def _execute_inner(
         model=wrapped, tools=tools, system_prompt=cfg.system_prompt,
         checkpointer=InMemoryAgentStore(), max_steps=budget.limits.max_model_calls,
         profile="autonomous", soft_tool_errors=False,
+        context_policy=cfg.context_policy,
     )
     state = await loop._ainvoke_with_dispatch(
         {"messages": [HumanMessage(content=prompt)]}, {"configurable": {"thread_id": run_id}},

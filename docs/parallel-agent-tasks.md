@@ -1,4 +1,4 @@
-# Bounded parallel Agent tasks (development candidate)
+# Bounded parallel Agent tasks
 
 `ParallelAgentRun` is host-planned fork/join for independent specialist tasks.
 Each `AgentTask` gives an explicit Agent, task ID, prompt and exact tool objects
@@ -48,10 +48,10 @@ are shared and receive per-invocation coordinates. Ambient text/reasoning
 sinks are never forwarded. This is an in-process, single-use primitive, not
 parallel StateGraph reducers, asynchronous background agents, remote
 scheduling, crash-safe batch recovery, shared workspaces, dynamic handoff
-or a production A2A coordinator. Those remain separate roadmap milestones.
+or a production A2A coordinator. The newer StateGraph and HandoffRun primitives are documented in [durable multi-agent workflows](durable-multi-agent.md); this individual primitive remains intentionally separate.
 
 [简体中文](parallel-agent-tasks.zh-CN.md)
 
-## Development acceptance
+## Original parallel-task acceptance
 
-CPython 3.11 and 3.12: each 452 tests passed, 3 skipped, including 15 parallel-task cases. Actual synthetic HTTP loopback checked two concurrent request-linked completions and rejection of a wrong identity without releasing a join. No external model calls. PostgreSQL/production acceptance and release remain separate.
+CPython 3.11 and 3.12: each 452 tests passed, 3 skipped, including 15 parallel-task cases. Actual synthetic HTTP loopback checked two concurrent request-linked completions and rejection of a wrong identity without releasing a join. No external model calls. The full release has its own acceptance gate; these results refer to the original parallel task implementation.
