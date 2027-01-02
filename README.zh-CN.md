@@ -4,7 +4,7 @@
 
 > **轻量、可嵌入的 Python Agent 运行时与 Harness SDK。**
 
-`v0.4.0.dev9` · 开发候选 · Python 3.11+ · [Apache-2.0](LICENSE)
+`v0.4.0.dev10` · 开发候选 · Python 3.11+ · [Apache-2.0](LICENSE)
 
 
 `qianzhi-harness` 抽离自千智（[Qianzhi](https://github.com/hqh0421/qianzhi)）AgentOS 平台的执行内核，专注于**轻量、有序执行与进程内集成**：无需部署 PostgreSQL、Redis 或重型服务编排，核心依赖 `pydantic`、`httpx` 与 `aiosqlite`（Python 3.11 另需 `typing-extensions` 类型兼容包），即可直连 Ollama、OpenAI 兼容端点或自定义模型适配器，构建具备明确执行与恢复原语的 Agent 应用。
@@ -26,7 +26,7 @@
 - **嵌入式 SQLite 检查点与时间旅行**：内置 `SqliteAgentStore`（异步 WAL 模式），支持状态快照、人工审批挂起（HITL）与回放恢复。
 - **四大标准执行范式**：`run_react`、`run_plan_and_execute`、`run_structured_step` 使用统一循环内核；`run_verify_refine` 独立编排宿主传入的生成与校验回调。
 
-- **高代码 Agent 组合**：显式 Agent 配置、有界顺序委托、子 Agent 上下文隔离和宿主授予的工具权限。
+- **高代码 Agent 组合**：显式 Agent 配置、有界顺序委托、子 Agent 上下文隔离和宿主授予的工具权限。 可选的宿主计划有界并行任务，共享逻辑调用预算，取消与全成功按序汇聚 ([指南](docs/parallel-agent-tasks.zh-CN.md))。
 - **状态图与安全恢复**：显式节点、条件路由、SQLite 检查点；已派发但未确认的节点不会自动重放。
 - **统一工具与运行事件**：参数规范化、显式注册、宿主策略，可选 OpenAI 兼容 SSE 模型流、工具参数分片聚合及无正文生命周期事件。
 - **严格审批恢复：** 精确待决令牌、原子分批决定，已领取的审批不盲重放（[指南](docs/approval-recovery.zh-CN.md)）；支持 SQLite、内存和可选 PostgreSQL 存储。
@@ -54,6 +54,7 @@ Harness 是执行与恢复 SDK，不是企业服务端、租户隔离或工具�
 | `profiles.py` | 三档模型配置：`ConstraintProfile`、`ProfileConfig`、`ToolBudgetCapMiddleware`、`infer_profile_from_model`、`resolve_profile` |
 | `guardrails.py` | `GuardrailMiddleware`、`GuardrailVerdict`、`TripwireTriggered`（支持 `raise` 与 `abort_message` 短路熔断） |
 | `agent.py` / `graph.py` | Agent 组合、有界显式状态图、本地检查点 |
+| `parallel.py` | 宿主计划有界并行执行、共享逻辑调用预算与取消汇聚 |
 | `toolkit.py` / `events.py` | 函数适配、校验、注册与生命周期事件 |
 | `mcp.py` / `a2a.py` | 可选官方 MCP 与 A2A 协议适配 |
 | `patterns.py` | 四大标准范式：`run_react`、`run_plan_and_execute`（`RequiredPlanMiddleware`）；`DeferredToolMiddleware` 为可选组件、`run_structured_step`（`OutputSchemaMiddleware` / `extract_structured_output`）、`run_verify_refine`（`VerifyVerdict` / `VerifyRefineResult`） |
@@ -90,6 +91,7 @@ python -m pip install ".[all]"
 python examples/quickstart.py        # 合成模型 + Python 工具 + SQLite
 python examples/mcp_connect.py       # 需 [mcp]，真实本地 stdio
 python examples/a2a_loopback.py      # 需 [a2a]，真实本地 A2A 1.0
+python examples/parallel_tasks.py     # synthetic parallel tasks, no external provider
 ```
 
 示例无需外部模型或真实凭证，使用合成输入验证本 SDK 的运行与协议行为，不代表真实模型推理质量或生产规模可靠性。

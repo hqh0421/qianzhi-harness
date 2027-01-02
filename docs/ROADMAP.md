@@ -30,7 +30,8 @@ This roadmap is directional, not a release commitment. Completed capabilities ar
 - [ ] Durable execution ledger, stable operation identity, receipt reconciliation, cancellation and recovery boundaries.
 - [ ] Durable human approval and authorization revalidation, cross-process failure injection.
 - [ ] Composable middleware, shared budgets, optional persistence adapters and redacted observability.
-- [ ] Safe branch/join semantics, explicitly bounded concurrency and tests against duplicate or unauthorized effects.
+- [x] Host-planned in-process bounded Agent fan-out, shared logical budgets, cancellation and all-success ordered join (dev10 candidate).
+- [ ] Parallel StateGraph branch/join reducers, durable graph concurrency, and tests against duplicate or unauthorized effects.
 
 ### 0.5 — Context and model adaptation
 

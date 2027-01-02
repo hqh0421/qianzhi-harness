@@ -4,7 +4,7 @@
 
 > **An embeddable Python agent runtime and harness SDK.**
 
-`v0.4.0.dev9` · Development candidate · Python 3.11+ · [Apache-2.0](LICENSE)
+`v0.4.0.dev10` · Development candidate · Python 3.11+ · [Apache-2.0](LICENSE)
 
 qianzhi-harness extracts the execution core from the [Qianzhi](https://github.com/hqh0421/qianzhi) AgentOS platform. Designed for lightweight, ordered, in-process execution. Its core depends on pydantic, httpx and aiosqlite, plus the typing-extensions backport on Python 3.11. Build agents with explicit orchestration and recovery primitives against Ollama, OpenAI-compatible endpoints or a custom model adapter without deploying PostgreSQL, Redis or a heavyweight orchestration service.
 
@@ -25,7 +25,7 @@ qianzhi-harness extracts the execution core from the [Qianzhi](https://github.co
 - **Embedded SQLite checkpoints and time travel:** SqliteAgentStore (asynchronous WAL mode) supports snapshots, suspension for human approval (HITL), replay and restoration.
 - **Four execution patterns:** `run_react`, `run_plan_and_execute`, and `run_structured_step` use the loop; `run_verify_refine` separately orchestrates caller-provided generation and verification callbacks.
 
-- **High-code Agent composition:** explicit Agent configuration and bounded, sequential delegation with isolated child context and host-granted tool capabilities.
+- **High-code Agent composition:** explicit Agent configuration and bounded, sequential delegation with isolated child context and host-granted tool capabilities. Optional host-planned bounded parallel tasks with shared logical call budgets, cancellation and ordered all-success join ([guide](docs/parallel-agent-tasks.md)).
 - **State graph and recovery:** explicit nodes, conditional routing and SQLite checkpoints. A node whose result is unknown after dispatch is not automatically replayed.
 - **Unified toolkit and event stream:** normalized tool arguments, explicit registration and host policies; optional OpenAI-compatible SSE model streaming, tool-fragment aggregation and content-free lifecycle events.
 - **Strict approval recovery:** exact pending approval tokens, atomic staged decisions and no blind claimed-round replay ([guide](docs/approval-recovery.md)); SQLite, in-memory and optional PostgreSQL stores.
@@ -53,6 +53,7 @@ The SDK supplies execution and recovery primitives, not an enterprise service, t
 | profiles.py | Three model profiles: ConstraintProfile, ProfileConfig, ToolBudgetCapMiddleware, infer_profile_from_model, resolve_profile |
 | guardrails.py | GuardrailMiddleware, GuardrailVerdict, TripwireTriggered (raise and abort_message short-circuit modes) |
 | `agent.py`, `graph.py` | Agent composition, bounded explicit state graphs, local checkpointing |
+| `parallel.py` | Host-planned bounded fork/join with shared logical budgets and cancellation |
 | `toolkit.py`, `events.py` | Function adapters, validation, registry and opt-in lifecycle events |
 | `mcp.py`, `a2a.py` | Optional official MCP and A2A protocol adapters |
 | patterns.py | Four standard patterns: run_react, run_plan_and_execute (RequiredPlanMiddleware / DeferredToolMiddleware), run_structured_step (OutputSchemaMiddleware / extract_structured_output), run_verify_refine (VerifyVerdict / VerifyRefineResult) |
@@ -89,6 +90,7 @@ From the candidate checkout, after installation:
 python examples/quickstart.py        # synthetic model + Python tool + SQLite
 python examples/mcp_connect.py       # requires [mcp]; real local stdio
 python examples/a2a_loopback.py      # requires [a2a]; real local A2A 1.0
+python examples/parallel_tasks.py     # synthetic parallel tasks, no external provider
 ```
 
 These examples require no external provider or credential. They verify runtime/protocol behavior using synthetic inputs. They do not evaluate real-model reasoning or production-scale reliability.

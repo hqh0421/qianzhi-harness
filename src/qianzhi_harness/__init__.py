@@ -21,6 +21,7 @@ from qianzhi_harness.graph import (
     SqliteGraphStore,
     StateGraph,
 )
+from qianzhi_harness.parallel import AgentTask, ParallelAgentError, ParallelAgentResult, ParallelAgentRun, ParallelTaskResult
 from qianzhi_harness.ledger import (
     ExecutionLedger, OperationBinding, OperationConflict, OperationDenied, OperationError, OperationKey,
     OperationReceipt, OperationRecoveryRequired, SqliteExecutionLedger, bind_operation, durable_tool,
@@ -83,12 +84,13 @@ from qianzhi_harness.profiles import (
 from qianzhi_harness.runtime import BudgetGuardMiddleware, ModelStreamError, ModelResponseError, OpenAICompatibleChatModel, create_harness_loop
 from qianzhi_harness.sqlite_store import SqliteAgentStore
 
-__version__ = "0.4.0.dev9"
+__version__ = "0.4.0.dev10"
 
 __all__ = [
     "__version__",
     "ApprovalError", "ApprovalRecoveryRequired",
     "AbortSignal", "Agent", "AgentBoundaryError", "AgentConfig", "AgentDelegation", "AgentLimits", "AgentResult", "AgentRun",
+    "AgentTask", "ParallelAgentError", "ParallelAgentResult", "ParallelAgentRun", "ParallelTaskResult",
     "ConditionalRoute", "END", "GraphBudgetExceeded", "GraphCheckpoint", "GraphConflictError", "GraphError",
     "GraphRecoveryRequired", "GraphStore", "InMemoryGraphStore", "SqliteGraphStore", "StateGraph",
     "ExecutionLedger", "PostgresExecutionLedger",
