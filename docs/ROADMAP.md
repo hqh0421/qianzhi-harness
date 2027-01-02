@@ -19,7 +19,7 @@ This roadmap is directional, not a release commitment. Completed capabilities ar
 - [x] Python agent and function-tool API, bounded sequential delegation, state graphs and SQLite checkpoints.
 - [x] Optional official MCP SDK (stdio and Streamable HTTP), official A2A SDK (local unary JSON-RPC client/server).
 - [x] Model SSE streaming, lifecycle events and executable examples.
-- [ ] Remote CI matrix and release readiness, including clean package installation, supported Python versions and documented compatibility.
+- [x] Remote CI matrix, release gates and clean package installation workflow.
 - [ ] Reproducible baseline comparisons with selected mature open-source SDKs.
 
 ### 0.4 — Reliable execution
@@ -30,13 +30,17 @@ This roadmap is directional, not a release commitment. Completed capabilities ar
 - [ ] Durable execution ledger, stable operation identity, receipt reconciliation, cancellation and recovery boundaries.
 - [ ] Durable human approval and authorization revalidation, cross-process failure injection.
 - [ ] Composable middleware, shared budgets, optional persistence adapters and redacted observability.
-- [ ] Safe branch/join semantics, explicitly bounded concurrency and tests against duplicate or unauthorized effects.
+- [x] Host-planned in-process bounded Agent fan-out, shared logical budgets, cancellation and all-success ordered join.
+- [x] Bounded parallel StateGraph reducers, SQLite committed-boundary recovery, conflict and unknown-stage rejection.
+- [x] Dynamic handoff: host-allowlisted routes, capability ceilings, shared call budget and hop limit.
 
 ### 0.5 — Context and model adaptation
 
+- [x] Opt-in context window, reserved output, whole-turn compaction and thread-bound host memory interface; not a complete long-term memory service.
 - [ ] Structured work log, artifact and memory interfaces, source-linked retrieval and hierarchical compaction.
 - [ ] Model capability profiles, configuration of context windows, tool selection, planning and verification.
 - [ ] Optional adapters for open model, memory, workspace and observability ecosystems.
+- [ ] Optional OpenTelemetry/OTLP adapter for metadata-only correlated model, tool, graph and Agent execution telemetry; no automatic exporter or prompt capture.
 - [ ] Reproducible comparison of task success, repeated success, latency, token cost and safety across models and harness configurations.
 
 ### 0.6 — Organization-level collaboration

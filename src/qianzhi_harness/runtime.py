@@ -14,6 +14,9 @@ from urllib.parse import urlsplit
 import httpx
 
 from qianzhi_harness.dispatch import _mask_dispatch
+from qianzhi_harness.context_window import (
+    ContextWindowMiddleware, ContextWindowPolicy, ContextWindowReport, ScopedMemory,
+)
 from qianzhi_harness.gateway import GatewaySettlementPolicy
 from qianzhi_harness.engine import (
     AgentLoop,
@@ -25,6 +28,7 @@ from qianzhi_harness.engine import (
     LoopRequest,
     Middleware,
     ModelOutcome,
+    SystemMessage,
     build_agent_loop,
     to_openai_messages,
     to_openai_tool,
@@ -775,9 +779,13 @@ class BudgetGuardMiddleware(Middleware):
     name = "budget_guard"
     harness_layer = "structure"
 
-    def __init__(self, *, max_steps: int = 12, task_class: str | None = None) -> None:
+    def __init__(self, *, max_steps: int = 12, task_class: str | None = None,
+                 trusted_context_nudges: bool = False) -> None:
+        if type(trusted_context_nudges) is not bool:
+            raise TypeError("trusted_context_nudges must be bool")
         self.max_steps = max(1, int(max_steps))
         self.task_class = task_class
+        self.trusted_context_nudges = trusted_context_nudges
 
     async def awrap_model_call(
         self,
@@ -809,10 +817,19 @@ class BudgetGuardMiddleware(Middleware):
             )
 
         messages = list(request.messages)
+        nudge = None
         if stagnation.action == "nudge":
-            messages.append(HumanMessage(content=f"检测到可能空转（{stagnation.detail}）。请更换参数、换工具或直接收尾。"))
+            nudge = f"检测到可能空转（{stagnation.detail}）。请更换参数、换工具或直接收尾。"
         elif progress.should_wrap_up:
-            messages.append(HumanMessage(content=wrap_up_nudge(progress)))
+            nudge = wrap_up_nudge(progress)
+
+        if nudge is not None:
+            if self.trusted_context_nudges:
+                # This is trusted SDK guidance, not a user turn. The strict
+                # context plan must preserve the most recent actual task.
+                messages.insert(0, SystemMessage(content=nudge))
+            else:
+                messages.append(HumanMessage(content=nudge))
 
         result = await handler(request.override(messages=messages))
         msg = result.message if isinstance(result, ModelOutcome) else result
@@ -837,16 +854,36 @@ def create_harness_loop(
     strict_tool_batches: bool = False,
     extra_hooks: Sequence[HarnessHook] = (),
     extra_middleware: Sequence[Middleware] = (),
+    context_policy: ContextWindowPolicy | None = None,
+    scoped_memory: ScopedMemory | None = None,
+    context_report_sink: Callable[[ContextWindowReport], None] | None = None,
 ) -> AgentLoop:
     """Assemble the canonical 5-layer Qianzhi Harness stack and return an executable AgentLoop."""
     p = resolve_profile(profile)
-    hooks: list[Any] = [
-        PatchToolCallsMiddleware(),
-        ContextMiddleware(memory=memory, skills=skills, max_tool_chars=max_tool_chars),
-        SummarizationMiddleware(max_input_tokens=max_input_tokens),
-        *extra_hooks,
-    ]
-    middleware: list[Any] = [BudgetGuardMiddleware(max_steps=max_steps)]
+    strict_context = None
+    if context_policy is not None:
+        strict_context = ContextWindowMiddleware(
+            context_policy, scoped_memory=scoped_memory, report_sink=context_report_sink,
+        )
+        context_policy.validate_model_output_limit(model)
+        # The final budget includes exactly the tools exposed by AgentLoop.
+        # Clear any stale provider binding even on a tool-free run.
+        model = model.bind_tools(())
+        context_policy.validate_model_output_limit(model)
+        hooks: list[Any] = [
+            ContextMiddleware(memory=memory, skills=skills, max_tool_chars=0),
+            *extra_hooks,
+        ]
+    else:
+        if scoped_memory is not None or context_report_sink is not None:
+            raise ValueError("Scoped memory and report sink require explicit context_policy")
+        hooks = [
+            PatchToolCallsMiddleware(),
+            ContextMiddleware(memory=memory, skills=skills, max_tool_chars=max_tool_chars),
+            SummarizationMiddleware(max_input_tokens=max_input_tokens),
+            *extra_hooks,
+        ]
+    middleware: list[Any] = [BudgetGuardMiddleware(max_steps=max_steps, trusted_context_nudges=strict_context is not None)]
     if p.max_visible_tools is not None:
         middleware.append(ToolBudgetCapMiddleware(max_visible_tools=p.max_visible_tools))
     middleware.extend(extra_middleware)
@@ -855,7 +892,8 @@ def create_harness_loop(
         model=model,
         tools=tools,
         system_prompt=system_prompt,
-        middleware=stack.middleware,
+        # Run the policy after middleware/tool narrowing on the provider view.
+        middleware=(*stack.middleware, strict_context) if strict_context is not None else stack.middleware,
         hooks=stack.hooks,
         checkpointer=checkpointer,
         soft_tool_errors=p.soft_tool_errors if soft_tool_errors is None else soft_tool_errors,

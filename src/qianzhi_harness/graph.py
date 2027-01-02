@@ -1,4 +1,4 @@
-"""Minimal sequential state graph with explicit, fail-closed checkpoint boundaries.
+"""State graph with bounded fork/join and explicit, fail-closed checkpoint boundaries.
 
 Nodes run in order and may call the existing Agent API; this module does not
 implement an LLM loop. Only successful node transitions commit their state.
@@ -10,6 +10,7 @@ change, and supply an authorization boundary for access to the store.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import json
@@ -17,15 +18,15 @@ import math
 import sqlite3
 import threading
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Generic, Literal, Protocol, TypeVar
 
 __all__ = [
-    "END", "ConditionalRoute", "StateGraph", "GraphCheckpoint", "GraphStore",
-    "InMemoryGraphStore", "SqliteGraphStore", "GraphError", "GraphConflictError",
-    "GraphRecoveryRequired", "GraphBudgetExceeded",
+    "END", "ConditionalRoute", "GraphBudgetExceeded", "GraphCheckpoint",
+    "GraphConflictError", "GraphError", "GraphJoinError", "GraphRecoveryRequired",
+    "GraphStore", "InMemoryGraphStore", "ParallelStage", "SqliteGraphStore", "StateGraph",
 ]
 
 END = "__end__"
@@ -48,6 +49,10 @@ class GraphRecoveryRequired(GraphError):
 
 class GraphBudgetExceeded(GraphError):
     """The persistent maximum step count prevents further dispatch."""
+
+
+class GraphJoinError(GraphError):
+    """A parallel stage failed; no partial state was committed or returned."""
 
 
 def _name(value: str, *, allow_end: bool = False) -> str:
@@ -239,13 +244,167 @@ class ConditionalRoute(Generic[StateT]):
         object.__setattr__(self, "targets", MappingProxyType(targets))
 
 
+@dataclass(frozen=True)
+class ParallelStage(Generic[StateT]):
+    """A host-declared bounded fork/join node with an isolated JSON snapshot per branch.
+
+    Branch declaration order, not completion order, determines the merge. Repeated
+    writes require a reducer for that key. A reducer folds the pre-stage value (if
+    present) and the branch patches in declaration order; otherwise the first patch
+    seeds the fold. Reducers must be synchronous pure functions over JSON values.
+    The branch and reducer callables are trusted, host-owned code, not sandboxed.
+
+    StateGraph claims the entire stage before dispatch and commits only an
+    all-success join. A failed/cancelled/incomplete stage is in-flight and is never
+    automatically replayed. The host must reconcile external side effects; use a
+    durable operation ledger for effectful branch operations. A stage counts as
+    one graph step, not a budget for external calls. Cancellation is cooperative;
+    synchronous code runs on the event loop and can block all branches. Offload
+    expensive work deliberately and ensure external effects are reconcilable.
+    """
+
+    branches: Mapping[str, Callable[[StateT], Mapping[str, Any] | Awaitable[Mapping[str, Any]]]]
+    reducers: Mapping[str, Callable[[Any, Any], Any]] = field(default_factory=dict)
+    max_concurrency: int = 4
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.branches, Mapping) or not isinstance(self.reducers, Mapping):
+            raise TypeError("Branches and reducers must be mappings")
+        branches = dict(self.branches)
+        reducers = dict(self.reducers)
+        if not 1 <= len(branches) <= 64:
+            raise ValueError("Parallel stage requires 1 to 64 branches")
+        if type(self.max_concurrency) is not int or not 1 <= self.max_concurrency <= 64:
+            raise ValueError("Parallel concurrency must be an integer in [1, 64]")
+        for name, branch in branches.items():
+            _name(name)
+            if not callable(branch) or isinstance(branch, ParallelStage):
+                raise TypeError("Branch must be a callable, not a nested ParallelStage")
+        for key, reducer in reducers.items():
+            if not isinstance(key, str) or not callable(reducer) or inspect.iscoroutinefunction(reducer):
+                raise ValueError("Reducer requires a string key and synchronous callable")
+        object.__setattr__(self, "branches", MappingProxyType(branches))
+        object.__setattr__(self, "reducers", MappingProxyType(reducers))
+
+    def _shape(self) -> list[Any]:
+        # Retain branch order in the definition digest, since reduction order
+        # is observable. Reducer order is independent per key.
+        return ["parallel", list(self.branches), sorted(self.reducers), self.max_concurrency]
+
+    async def __call__(self, state: StateT) -> Mapping[str, Any]:
+        snapshot = _copy_state(state)
+        branches = tuple(self.branches.items())
+        failures: list[tuple[str, bool]] = []
+        patches: dict[int, dict[str, Any]] = {}
+
+        def fail(name: str, cancelled: bool = False) -> None:
+            if not failures:
+                failures.append((name, cancelled))
+
+        async def invoke(index: int) -> dict[str, Any] | None:
+            name, branch = branches[index]
+            if failures:
+                return None
+            try:
+                value = branch(_copy_state(snapshot))
+                if inspect.isawaitable(value):
+                    value = await value
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise asyncio.CancelledError()
+                return _copy_state(value)
+            except asyncio.CancelledError:
+                fail(name, True)
+                raise
+            # Host branch exceptions all make this stage uncertain.
+            except Exception:  # noqa: BLE001
+                fail(name)
+                return None
+
+        active: dict[asyncio.Task, int] = {}
+        next_index = 0
+        # TaskGroup drains already-started tasks on external cancellation.
+        # Do not pre-schedule waiting branches: a child latches its failure
+        # before returning, so no new branch is admitted after it is known.
+        async with asyncio.TaskGroup() as group:
+            while active or next_index < len(branches):
+                while not failures and next_index < len(branches) and len(active) < self.max_concurrency:
+                    task = group.create_task(invoke(next_index))
+                    active[task] = next_index
+                    next_index += 1
+                if not active:
+                    break
+                done, _ = await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    index = active.pop(task)
+                    if task.cancelled():
+                        fail(branches[index][0], True)
+                    else:
+                        patch = task.result()
+                        if patch is not None:
+                            patches[index] = patch
+                if failures:
+                    for task in active:
+                        task.cancel()
+                    break
+
+        if failures:
+            name, cancelled = failures[0]
+            if cancelled:
+                raise asyncio.CancelledError()
+            raise GraphJoinError(f"Parallel branch {name!r} failed; join withheld")
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            raise asyncio.CancelledError()
+        if len(patches) != len(branches):
+            raise GraphJoinError("Parallel stage incomplete; join withheld")
+
+        merged: dict[str, Any] = {}
+        field_sizes: dict[str, int] = {}
+        encoded_size = 2  # JSON object braces
+        for index in range(len(branches)):
+            for key, value in patches[index].items():
+                reducer = self.reducers.get(key)
+                if reducer is None and key in merged:
+                    raise GraphJoinError("Parallel writes conflict; declare a reducer; join withheld")
+                try:
+                    if reducer is not None and (key in merged or key in snapshot):
+                        # The arguments are isolated from snapshots, other
+                        # reducers and other branch results.
+                        old = merged[key] if key in merged else snapshot[key]
+                        value = reducer(
+                            _copy_state({"value": old})["value"],
+                            _copy_state({"value": value})["value"],
+                        )
+                        if inspect.isawaitable(value):
+                            if inspect.iscoroutine(value):
+                                value.close()
+                            raise TypeError("Reducer must be synchronous")
+                    candidate = _copy_state({key: value})
+                    field_size = len(json.dumps(
+                        candidate, ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+                    ).encode("utf-8")) - 2
+                    if key in field_sizes:
+                        encoded_size += field_size - field_sizes[key]
+                    else:
+                        encoded_size += field_size + bool(field_sizes)
+                    if encoded_size > _MAX_STATE_BYTES:
+                        raise ValueError("Parallel merge exceeds state limit")
+                    field_sizes[key] = field_size
+                    merged[key] = candidate[key]
+                except Exception:  # noqa: BLE001 -- any reducer exception withholds the join
+                    raise GraphJoinError("Parallel reducer or patch invalid; join withheld") from None
+        return merged
+
+
 class StateGraph(Generic[StateT]):
-    """Sequential graph; node returns a top-level state patch, not a shared write.
+    """Sequential transitions and explicit parallel fork/join nodes.
 
     A node receives an isolated copy (typed with e.g. TypedDict), and a
     synchronous selector receives an isolated copy of the merged state.
-    Patches shallow-merge by key; there are no parallel reducers. END has no
-    node. Cycles are allowed but bounded by a persistent max_steps.
+    Patches shallow-merge by key; ParallelStage optionally reduces keys
+    within an atomic checkpoint boundary. END has no node. Cycles are
+    allowed but bounded by a persistent max_steps.
     """
 
     def __init__(
@@ -276,6 +435,8 @@ class StateGraph(Generic[StateT]):
             else:
                 shape[name] = ["direct", edge]
                 dests = (edge,)
+            if isinstance(node, ParallelStage):
+                shape[name].append(node._shape())
             for destination in dests:
                 if not isinstance(destination, str) or (destination != END and destination not in nodes):
                     raise ValueError("Edge points to unknown node")
