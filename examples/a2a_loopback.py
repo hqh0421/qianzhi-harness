@@ -10,12 +10,14 @@ import asyncio
 import secrets
 import socket
 import uuid
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import uvicorn
 from a2a.types import a2a_pb2 as proto
 
 from qianzhi_harness import AIMessage, ChatModelBase, run_react
-from qianzhi_harness.a2a import A2AClient, A2APeer, create_local_a2a_app
+from qianzhi_harness.a2a import A2AClient, A2ADurableTaskStore, A2APeer, create_local_a2a_app
 
 
 class LocalSyntheticModel(ChatModelBase):
@@ -57,15 +59,19 @@ async def main():
                         await serving
                         raise RuntimeError("Local server exited")
                     await asyncio.sleep(0.01)
-            async with A2AClient(A2APeer(
-                endpoint, "example", "1", "text", token, allow_loopback_http=True
-            )) as client:
-                result = await client.send_text("hello")
-                if not isinstance(result, proto.Task):
-                    raise TypeError("Expected a task")
-                task = await client.get_task(result.id)
-                assert task.status.state == proto.TaskState.TASK_STATE_COMPLETED
-                print(task.artifacts[0].parts[0].text)
+            peer = A2APeer(endpoint, "example", "1", "text", token, allow_loopback_http=True)
+            secret = secrets.token_bytes(32)
+            with TemporaryDirectory(prefix="qianzhi-a2a-demo-") as directory:
+                path = Path(directory) / "receipts.db"
+                async with A2AClient(peer, task_store=A2ADurableTaskStore(path, "demo", secret)) as client:
+                    result = await client.send_text("hello")
+                    if not isinstance(result, proto.Task):
+                        raise TypeError("Expected a task")
+                # The server is still running. Open a new client without resending.
+                async with A2AClient(peer, task_store=A2ADurableTaskStore(path, "demo", secret)) as restored:
+                    task = await restored.get_task(result.id)
+                    assert task.status.state == proto.TaskState.TASK_STATE_COMPLETED
+                    print(task.artifacts[0].parts[0].text)
         finally:
             server.should_exit = True
             await asyncio.wait_for(serving, timeout=5)

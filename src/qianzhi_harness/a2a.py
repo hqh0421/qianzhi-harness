@@ -2,7 +2,7 @@
 
 Uses the official a2a-sdk; no protocol implementation is embedded here.
 Client support: unary JSON-RPC text messages, tasks, get, cancel and returned
-artifacts. Streaming, push notifications, attachment dereferencing and remote
+artifacts. Optional scoped durable client receipts. Streaming, push notifications, attachment dereferencing and remote
 server deployment are intentionally not supported by this P0 adapter.
 """
 
@@ -12,13 +12,18 @@ import asyncio
 import hmac
 import inspect
 import ipaddress
+import json
 import math
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Self
 from urllib.parse import urlsplit
 
 import httpx
+
+from qianzhi_harness.engine.sqlite_connection import sqlite_connection
+from qianzhi_harness.engine.sqlite_setup import setup_sqlite_schema
 
 try:
     from a2a.auth.user import User
@@ -37,7 +42,7 @@ try:
 except ImportError as exc:
     raise ImportError("A2A integration requires qianzhi-harness[a2a]") from exc
 
-__all__ = ["A2AClient", "A2AError", "A2AOutcomeUnknown", "A2APeer", "create_local_a2a_app"]
+__all__ = ["A2AClient", "A2ADurableTaskStore", "A2AError", "A2AOutcomeUnknown", "A2APeer", "create_local_a2a_app"]
 
 _MAX_TEXT_BYTES = 32 * 1024
 _MAX_RPC_BYTES = 512 * 1024
@@ -115,6 +120,105 @@ class A2APeer:
             raise TypeError("signature_verifier must be callable")
 
 
+_TASK_SCHEMA = """
+CREATE TABLE IF NOT EXISTS qianzhi_a2a_task_ownership_v1 (
+    binding TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    context_id TEXT NOT NULL,
+    receipt_mac TEXT NOT NULL,
+    PRIMARY KEY (binding, task_id)
+);
+"""
+
+
+def _task_identity(value: str) -> str:
+    if (type(value) is not str or not value or len(value.encode("utf-8")) > 1024
+            or any(ord(c) < 32 or ord(c) == 127 for c in value)):
+        raise ValueError("Invalid A2A task or context identity")
+    return value
+
+
+@dataclass(frozen=True)
+class A2ADurableTaskStore:
+    """Opt-in SQLite client receipts, not a remote task execution store.
+
+    The trusted host supplies an authenticated scope and a stable private
+    secret (at least 32 random bytes). The binding includes the exact peer
+    endpoint, identity, skill and credential using HMAC; neither the bearer
+    nor the secret nor the raw host scope is written to the database. Only
+    validated task/context IDs learned from a send are persisted with a receipt MAC. The host
+    must protect the database file and secret, and choose scopes itself.
+    Rotating the credential or secret deliberately prevents old receipt use.
+    This does not resume a lost send, authenticate the server or persist its
+    execution; the peer still decides whether a task exists and is authorized.
+    """
+
+    path: Path
+    scope: str = field(repr=False)
+    scope_secret: bytes = field(repr=False)
+
+    def __post_init__(self) -> None:
+        path = Path(self.path)
+        if str(path) == ":memory:":
+            raise ValueError("Durable A2A ownership requires a persistent database path")
+        object.__setattr__(self, "path", path.resolve())
+        if (type(self.scope) is not str or not self.scope.strip() or len(self.scope.encode("utf-8")) > 256
+                or any(ord(c) < 32 or ord(c) == 127 for c in self.scope)):
+            raise ValueError("Explicit bounded host scope required")
+        if type(self.scope_secret) is not bytes or not 32 <= len(self.scope_secret) <= 128:
+            raise ValueError("Host scope secret must be 32-128 bytes")
+
+    def _binding(self, peer: A2APeer) -> str:
+        identity = json.dumps([
+            "qianzhi-a2a-ownership-v1", self.scope,
+            str(_url(peer.endpoint, peer.allow_loopback_http)),
+            peer.expected_name, peer.expected_version, peer.expected_skill,
+            peer.bearer_token,
+        ], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return hmac.digest(self.scope_secret, identity, "sha256").hex()
+
+    def _receipt_mac(self, binding: str, task_id: str, context_id: str) -> str:
+        receipt = json.dumps(["qianzhi-a2a-receipt-v1", binding, task_id, context_id],
+                             ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return hmac.digest(self.scope_secret, receipt, "sha256").hex()
+
+    async def _initialize(self) -> None:
+        await setup_sqlite_schema(self.path, _TASK_SCHEMA)
+
+    async def _record(self, binding: str, task_id: str, context_id: str) -> None:
+        task_id, context_id = _task_identity(task_id), _task_identity(context_id)
+        async with sqlite_connection(self.path, timeout=0.5) as db:
+            await db.execute(
+                "INSERT OR IGNORE INTO qianzhi_a2a_task_ownership_v1 VALUES (?, ?, ?, ?)",
+                (binding, task_id, context_id, self._receipt_mac(binding, task_id, context_id)),
+            )
+            async with db.execute(
+                "SELECT context_id, receipt_mac FROM qianzhi_a2a_task_ownership_v1 WHERE binding = ? AND task_id = ?",
+                (binding, task_id),
+            ) as cursor:
+                row = await cursor.fetchone()
+            if (row is None or row[0] != context_id or not isinstance(row[1], str)
+                    or not hmac.compare_digest(row[1], self._receipt_mac(binding, task_id, context_id))):
+                raise A2AError("Conflicting A2A task identity")
+            await db.commit()
+
+    async def _context(self, binding: str, task_id: str) -> str | None:
+        _task_identity(task_id)
+        async with sqlite_connection(self.path, timeout=0.5) as db, db.execute(
+            "SELECT context_id, receipt_mac FROM qianzhi_a2a_task_ownership_v1 WHERE binding = ? AND task_id = ?",
+            (binding, task_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        context_id = _task_identity(row[0])
+        if not isinstance(row[1], str) or not hmac.compare_digest(
+            row[1], self._receipt_mac(binding, task_id, context_id)
+        ):
+            raise A2AError("A2A task receipt integrity failed")
+        return context_id
+
+
 class _BoundedStream(httpx.AsyncByteStream):
     def __init__(self, stream: httpx.AsyncByteStream):
         self.stream = stream
@@ -168,16 +272,21 @@ class _PinnedTransport(httpx.AsyncBaseTransport):
 class A2AClient:
     """Context-managed, unary A2A SDK client pinned to one trusted peer.
 
-    Task IDs are tracked within this client session. External durable ownership
-    recovery, card signature PKI and production egress controls remain host
-    responsibilities. TLS validates HTTPS peers; card identity fields alone
+    Task IDs are tracked within this client session by default. An optional
+    host-scoped SQLite receipt store restores ownership of known task IDs when
+    reopening the same verified peer. Card signature PKI and production egress
+    controls remain host responsibilities. TLS validates HTTPS peers; card identity fields alone
     are not cryptographic authentication. No automatic send or cancel retry.
     Cancellation acknowledges task state, never rollback of prior side effects.
     Nonterminal tasks require explicit host polling, not resubmission.
     """
 
-    def __init__(self, peer: A2APeer):
+    def __init__(self, peer: A2APeer, *, task_store: A2ADurableTaskStore | None = None):
+        if task_store is not None and not isinstance(task_store, A2ADurableTaskStore):
+            raise TypeError("Expected A2ADurableTaskStore")
         self._peer = peer
+        self._task_store = task_store
+        self._binding = None if task_store is None else task_store._binding(peer)
         self._endpoint = _url(peer.endpoint, peer.allow_loopback_http)
         self._card_url = self._endpoint.copy_with(path=AGENT_CARD_WELL_KNOWN_PATH)
         self._http = httpx.AsyncClient(
@@ -204,6 +313,8 @@ class A2AClient:
                 if self._peer.signature_verifier is not None:
                     self._peer.signature_verifier(card)  # must raise on failed signature validation
                 self._validate_card(card)
+                if self._task_store is not None:
+                    await self._task_store._initialize()
                 self._sdk = ClientFactory(ClientConfig(
                     httpx_client=self._http, streaming=False, polling=False,
                     supported_protocol_bindings=["JSONRPC"], accepted_output_modes=["text/plain"],
@@ -261,7 +372,12 @@ class A2AClient:
             async with asyncio.timeout(self._peer.timeout_s):
                 async for event in sdk.send_message(request):
                     if event.HasField("task") and event.task.id:
-                        self._task_ids.add(event.task.id)
+                        if self._task_store is not None:
+                            # Persist before returning an ID; never resubmit on failure.
+                            assert self._binding is not None
+                            await self._task_store._record(self._binding, event.task.id, event.task.context_id)
+                        else:
+                            self._task_ids.add(event.task.id)
                         return event.task
                     if event.HasField("message"):
                         return event.message
@@ -273,18 +389,29 @@ class A2AClient:
         except Exception:  # noqa: BLE001 - fail closed without leaking private data
             raise A2AOutcomeUnknown("A2A send outcome may be unknown; reconcile before retrying") from None
 
-    def _require_task(self, task_id: str) -> Any:
+    async def _require_task(self, task_id: str) -> tuple[Any, str | None]:
         sdk = self._require_open()
-        if not isinstance(task_id, str) or task_id not in self._task_ids:
-            raise A2AError("A2A task is not owned by this client session")
-        return sdk
+        if self._task_store is None:
+            if not isinstance(task_id, str) or task_id not in self._task_ids:
+                raise A2AError("A2A task is not owned by this client session")
+            return sdk, None
+        try:
+            assert self._binding is not None
+            context_id = await self._task_store._context(self._binding, task_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - never dispatch on unreadable local receipts
+            raise A2AError("A2A durable ownership lookup failed") from None
+        if context_id is None:
+            raise A2AError("A2A task is not owned by this host scope")
+        return sdk, context_id
 
     async def get_task(self, task_id: str) -> proto.Task:
-        sdk = self._require_task(task_id)
+        sdk, context_id = await self._require_task(task_id)
         try:
             async with asyncio.timeout(self._peer.timeout_s):
                 result = await sdk.get_task(proto.GetTaskRequest(id=task_id))
-                if result.id != task_id:
+                if result.id != task_id or (context_id is not None and result.context_id != context_id):
                     raise A2AError("A2A task identity mismatch")
                 return result
         except asyncio.CancelledError:
@@ -293,11 +420,15 @@ class A2AClient:
             raise A2AError("A2A task query failed") from None
 
     async def cancel_task(self, task_id: str) -> proto.Task:
-        sdk = self._require_task(task_id)
+        sdk, context_id = await self._require_task(task_id)
+        if context_id is not None:
+            # A separate read-only preflight guards known context mismatch.
+            # The authenticated peer must still enforce task authorization.
+            await self.get_task(task_id)
         try:
             async with asyncio.timeout(self._peer.timeout_s):
                 result = await sdk.cancel_task(proto.CancelTaskRequest(id=task_id))
-                if result.id != task_id:
+                if result.id != task_id or (context_id is not None and result.context_id != context_id):
                     raise A2AError("A2A task identity mismatch")
                 return result
         except asyncio.CancelledError:
