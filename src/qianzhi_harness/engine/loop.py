@@ -427,7 +427,12 @@ class AgentLoop:
         self, value, config, *, abort_signal: Any, event_sink: EventSink | None,
         invocation: _Invocation,
     ) -> dict[str, Any]:
-        with _bind_invocation(invocation):
+        # Isolate transient summary caches and auxiliary-call attempts per
+        # invocation, including errors and cancellation. Local import avoids
+        # a context_window -> engine import cycle.
+        from qianzhi_harness.context_window import _semantic_run_scope
+
+        with _bind_invocation(invocation), _semantic_run_scope():
             emitter, token, node_token = start_observing(event_sink, run_id=invocation.invocation_id)
             abort_token = set_stream_abort_check(abort_signal.check if abort_signal is not None else None)
             try:

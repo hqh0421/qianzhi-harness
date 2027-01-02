@@ -37,6 +37,9 @@ This roadmap is directional, not a release commitment. Completed capabilities ar
 ### 0.5 — Context and model adaptation
 
 - [x] Opt-in context window, reserved output, whole-turn compaction and thread-bound host memory interface; not a complete long-term memory service.
+- [x] Optional structured semantic compaction with bounded auxiliary dispatch, permissioned text tool-result archive/recall and host-scoped cross-session lexical search in the development SDK.
+- [x] Optional SDK lifecycle and context telemetry through host-supplied OpenTelemetry API, including neutral OTLP span data; no automatic export or content capture.
+- [ ] Integrate and verify an authorized external semantic-memory adapter, organization-level retrieval and collector ingestion with real service boundaries.
 - [ ] Structured work log, artifact and memory interfaces, source-linked retrieval and hierarchical compaction.
 - [ ] Model capability profiles, configuration of context windows, tool selection, planning and verification.
 - [ ] Optional adapters for open model, memory, workspace and observability ecosystems.

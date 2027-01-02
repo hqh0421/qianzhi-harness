@@ -10,8 +10,18 @@ from qianzhi_harness.events import AgentRunEvent, EventSink, EventType, RunEvent
 from qianzhi_harness.context_window import (
     ContextWindowError, ContextWindowExceeded, ContextWindowMiddleware, ContextWindowPlan,
     ContextWindowPolicy, ContextWindowReport, MemoryRecord, MemoryScope, MemoryScopeError,
-    MemoryStore, ScopedMemory, SqliteMemoryStore, TokenEstimator,
+    MemoryStore, ModelSemanticSummarizer, ScopedMemory, SemanticCompaction, SemanticCompactionError,
+    SemanticCompressionRequest, SemanticEvidence, SemanticSource, SemanticSummarizer, SemanticSummary,
+    SqliteMemoryStore, TokenEstimator,
 )
+from qianzhi_harness.context_offload import (
+    ArchivedToolResult, OffloadAccessError, OffloadBinding, OffloadError, OffloadReport,
+    SqliteOffloadStore, ToolResultOffloadMiddleware,
+)
+from qianzhi_harness.memory_retrieval import (
+    MemoryRetrievalError, MemoryRetrievalMiddleware, MemoryRetrievalReport, MemoryRetriever, SqliteLexicalMemoryStore,
+)
+from qianzhi_harness.observability import OpenTelemetryObserver
 from qianzhi_harness.gateway import GatewaySettlementPolicy
 from qianzhi_harness.graph import (
     END,
@@ -92,7 +102,7 @@ from qianzhi_harness.profiles import (
 from qianzhi_harness.runtime import BudgetGuardMiddleware, ModelStreamError, ModelResponseError, OpenAICompatibleChatModel, create_harness_loop
 from qianzhi_harness.sqlite_store import SqliteAgentStore
 
-__version__ = "0.4.0"
+__version__ = "0.5.0.dev1"
 
 __all__ = [
     "__version__",
@@ -106,6 +116,12 @@ __all__ = [
     "ContextWindowError", "ContextWindowExceeded", "ContextWindowMiddleware", "ContextWindowPlan",
     "ContextWindowPolicy", "ContextWindowReport", "MemoryRecord", "MemoryScope", "MemoryScopeError",
     "MemoryStore", "ScopedMemory", "SqliteMemoryStore", "TokenEstimator",
+    "ModelSemanticSummarizer", "SemanticCompaction", "SemanticCompactionError", "SemanticCompressionRequest",
+    "SemanticEvidence", "SemanticSource", "SemanticSummarizer", "SemanticSummary",
+    "ArchivedToolResult", "OffloadAccessError", "OffloadBinding", "OffloadError", "OffloadReport",
+    "SqliteOffloadStore", "ToolResultOffloadMiddleware",
+    "MemoryRetrievalError", "MemoryRetrievalMiddleware", "MemoryRetrievalReport", "MemoryRetriever",
+    "SqliteLexicalMemoryStore", "OpenTelemetryObserver",
     "ExecutionLedger", "PostgresExecutionLedger",
     "OperationBinding", "OperationConflict", "OperationDenied", "OperationError", "OperationKey",
     "OperationReceipt", "OperationRecoveryRequired", "SqliteExecutionLedger", "bind_operation", "durable_tool",

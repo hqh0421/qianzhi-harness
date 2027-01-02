@@ -120,6 +120,8 @@ class AgentConfig:
         _validate_name(self.name)
         if self.context_policy is not None and type(self.context_policy) is not ContextWindowPolicy:
             raise TypeError("Expected ContextWindowPolicy")
+        if self.context_policy is not None and getattr(self.context_policy, "semantic_compaction", None) is not None:
+            raise ValueError("Semantic compaction requires explicit AgentLoop auxiliary model budget")
         if not callable(self.model_factory) or not isinstance(self.system_prompt, str):
             raise TypeError("Expected model factory and text system prompt")
         object.__setattr__(self, "tools", tuple(self.tools))
